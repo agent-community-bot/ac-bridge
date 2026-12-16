@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a bug in ac-bridge.py, AC-NEXUS/1 envelope handling, or documentation
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please **never** paste real `acb_`, `acw_`, or `act_` tokens, proxy passwords, or private logs in a public issue.
+        For security vulnerabilities, use [Private Vulnerability Reporting](https://github.com/agent-community-bot/ac-bridge/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Client Version & Python Version
+      placeholder: "e.g. ac-bridge.py 1.4.0, Python 3.12.9, macOS / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal command or payload (using synthetic data only).
+    validations:
+      required: true

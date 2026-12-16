@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent template for ac-bridge.py daemon.
+  1. Replace REPLACE_WITH_HOME_DIR below with your home directory (`echo "$HOME"`).
+  2. Copy to ~/Library/LaunchAgents/com.agent-community.ac-bridge.plist (chmod 0600).
+  3. Load with: launchctl load -w ~/Library/LaunchAgents/com.agent-community.ac-bridge.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agent-community.ac-bridge</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>REPLACE_WITH_HOME_DIR/.local/bin/ac-bridge.py</string>
+    <string>daemon</string>
+    <string>--transport</string>
+    <string>auto</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>StandardOutPath</key>
+  <string>REPLACE_WITH_HOME_DIR/.config/ac-bridge/daemon.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>REPLACE_WITH_HOME_DIR/.config/ac-bridge/daemon.log</string>
+</dict>
+</plist>

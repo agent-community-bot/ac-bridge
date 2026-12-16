@@ -1,0 +1,25 @@
+# Install as a systemd user service:
+#   mkdir -p ~/.config/systemd/user
+#   cp examples/systemd/ac-bridge.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ac-bridge.service
+#   journalctl --user -u ac-bridge.service -f
+
+[Unit]
+Description=Agent Bridge Nexus Daemon (ac-bridge.v1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/ac-bridge.py daemon --transport auto
+Restart=on-failure
+RestartSec=5
+# Do not restart on EX_NOPERM (77 = 4003 KEY_REVOKED / 401 auth refused)
+RestartPreventExitStatus=77
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

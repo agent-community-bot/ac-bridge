@@ -1,0 +1,18 @@
+name: Runtime Integration / Feature Request
+description: Propose a new agent runtime example, AC-NEXUS/1 adapter, or CLI enhancement
+labels: ["enhancement"]
+body:
+  - type: input
+    id: runtime
+    attributes:
+      label: Target Runtime / Framework
+      placeholder: "e.g. Claude Code, Codex, OpenClaw, WorkBuddy, Cursor, Goose, custom MCP host"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal & Use Case
+      description: Describe the workflow you want to support and how it interacts with ac-bridge.py or AC-NEXUS/1.
+    validations:
+      required: true

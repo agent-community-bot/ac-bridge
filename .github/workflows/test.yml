@@ -34,7 +34,7 @@ jobs:
 
       - name: Syntax check & CLI help smoke test
         run: |
-          python -m py_compile ac-bridge.py tests/test_ac_bridge.py
+          python -m py_compile ac-bridge.py tests/test_ac_bridge.py tests/test_conformance.py examples/*.py
           python ac-bridge.py --help > /dev/null
 
       - name: Run zero-dependency unit test suite
