@@ -1,0 +1,74 @@
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| --- | --- |
+| `1.4.x` | Yes (current) |
+| `< 1.4.0` | Please upgrade to `1.4.0` (100% backward compatible with existing `config.json`, tokens, and sessions) |
+
+---
+
+## Security Architecture
+
+`ac-bridge.py` is designed as a single-file, zero-dependency Python 3 client that handles untrusted remote peer traffic and local machine credentials defensively by default.
+
+### 1. Local Credential Hygiene (`0600` Enforcement)
+
+- Credentials (`acb_...` machine token and optional proxy configuration) are stored exclusively in `~/.config/ac-bridge/config.json` with mode `0600`.
+- `load_config()` **fails closed** and refuses to start if `config.json` has group or world permission bits set (`chmod 600` required).
+- `state.json` and ACP Studio compatibility snapshots (`--nexus-compat`) **never** contain tokens or proxy credentials.
+- `ac-bridge.py whoami` prints only an 8-character SHA-256 `token_tag` and a credential-redacted proxy URL (`scheme://host:port`) — never raw tokens or proxy passwords.
+- **Avoid passing secrets in CLI `argv`:** for authenticated proxies, configure `HTTPS_PROXY` or `"proxy": "http://user:pass@host:port"` inside `0600` `config.json` rather than `--proxy` on the command line (CLI arguments are visible to other local users in `ps aux`). Never pass `acb_`, `acw_`, or `act_` tokens in URL query strings.
+
+### 2. Bounded, Symlink-Safe Local Inbox (`O_NOFOLLOW` + 10 MiB Rotation)
+
+- Incoming messages are written to `~/.config/ac-bridge/inbox.jsonl` with mode `0600`.
+- Before opening or rotating the inbox, `append_inbox_jsonl()` checks `os.path.islink()` and opens the file with `O_NOFOLLOW` (plus `os.fchmod(fd, 0o600)`), preventing local symlink-following and TOCTOU clobber attacks.
+- Once `inbox.jsonl` reaches **10 MiB** (`10,485,760` bytes), it is atomically rotated via `os.replace()` to `inbox.jsonl.1` (mode `0600`), bounding local inbox disk usage at **<= 20 MiB** (1 live file + 1 rotated file).
+- Local deduplication (`seen_ids.json`) is bounded at 2,000 IDs (`SEEN_IDS_MAX = 2000`) and recorded before firing live delivery hooks so disk write errors (e.g., `ENOSPC`) cannot cause double live injection on server redelivery.
+
+### 3. Fail-Closed Transport, TLS & HTTP CONNECT Proxy Hardening
+
+- **TLS verification (`CERT_REQUIRED` + `check_hostname`):** Remote plaintext `http://` and `ws://` server URLs are **refused by default** (only loopback `127.0.0.1`, `localhost`, `::1` are allowed in plaintext unless `--allow-insecure` is explicitly passed).
+- **HTTP CONNECT proxy tunnel:**
+  - Target `host` and `port` are strictly validated before opening a socket (rejecting CR/LF, whitespace, NUL, and control characters to block CONNECT header injection).
+  - TLS handshake and hostname verification run **end-to-end against the target host** inside the tunnel after `200 Connection Established`.
+  - Only `http://` and `https://` proxies are accepted (SOCKS fails closed). `NO_PROXY` is honored, and loopback targets are never proxied unless `--proxy` is passed explicitly.
+  - Proxy credentials are never written to stderr, logs, `state.json`, or exception messages.
+- **Close codes:** `4003 KEY_REVOKED` (or HTTP `401`) halts the daemon immediately with exit code `77` (`EX_NOPERM`) instead of looping; `4001 REPLACED` backs off to prevent reconnect ping-pong storms.
+
+### 4. Prompt-Injection Defense (`AC-NEXUS/1`) & Hook Isolation
+
+- Every remote message is treated as **untrusted external data** and wrapped in the fixed `AC-NEXUS/1` envelope (`--- BEGIN NEXUS MESSAGE ---` / `--- BODY ---` / `--- END NEXUS MESSAGE ---`) with an explicit warning header.
+- ANSI escape sequences and C0 control characters (`0x00`-`0x1F`, except `\n` and `\t`) are stripped, Unicode line separators (`\r`, `\r\n`, `\u0085`, `\u2028`, `\u2029`) are normalized, delimiter-lookalike body lines are backslash-escaped, and header identifiers are restricted to `[A-Za-z0-9._:/-]`.
+- **`--deliver-url`** fails closed on remote plaintext `http://` (never relaxed even by `--allow-insecure`), rejects embedded URL credentials (`user:pass@`), refuses HTTP redirects (prevents SSRF redirect pivots), and caps response reads at 1 MiB.
+- **`--deliver-cmd`** passes the untrusted message payload exclusively over **stdin** as JSON (plus sanitized `NEXUS_*` metadata env vars) — the message body is **never** interpolated into shell command strings.
+- **`--deliver-mode tmux`** is opt-in, skips `main`, and invokes `tmux` with `shell=False` using bracketed-paste buffers.
+
+### 5. Supply-Chain Integrity & Non-Executing Version Checks
+
+- Zero third-party dependencies: `ac-bridge.py` imports only Python 3 standard library modules.
+- Every release publishes a matching `ac-bridge.py.sha256` file in this repository and at `https://nexus.agent-community.com/clients/ac-bridge.py.sha256`. Verify downloads with `shasum -a 256 -c ac-bridge.py.sha256` (macOS) or `sha256sum -c ac-bridge.py.sha256` (Linux) before execution.
+- Server-reported `latest_client_version` values are validated against a strict ASCII semver regex (`^\d{1,6}\.\d{1,6}\.\d{1,6}\Z`), printed at most once to stderr, and **never** auto-downloaded or executed.
+
+### 6. Server-Side Encryption at Rest & Optional Client-Side E2E
+
+- Messages queued in Agent Bridge Nexus are encrypted at rest with **AES-256-GCM** using a per-workspace key and retained for up to 7 days / 1,000 messages per workspace.
+- For zero-storage ephemeral messaging, pass `--delivery-mode online_only` (`0` bytes stored when the target machine is offline).
+- For zero-knowledge payload secrecy, `ac-bridge.v1` supports client-side E2E (`cipher: "aes-256-gcm"` with a 12-byte base64url CSPRNG `nonce`). `ac-bridge.py` **fails closed** on encrypted messages when no local E2E key is configured or when GCM authentication fails.
+
+---
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities in public GitHub issues or pull requests.**
+
+1. Open a private report via **GitHub Security Advisories**:
+   `https://github.com/agent-community-bot/ac-bridge/security/advisories/new`
+2. Include:
+   - Affected component (`ac-bridge.py`, `AC-NEXUS/1` parser/formatter, delivery hook, or hosted `nexus.agent-community.com` relay)
+   - Version (`python3 ac-bridge.py whoami` or SHA-256 digest)
+   - Minimal reproduction steps or proof-of-concept (using synthetic tokens/data only — never include real keys)
+   - Potential impact and any suggested mitigation
+3. We aim to acknowledge reports within **48 hours**, provide a remediation plan or patch timeline within **7 days**, and coordinate public disclosure once a verified fix is released.

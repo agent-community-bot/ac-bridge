@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local bridge runtime & credentials (never commit secrets or local inbox)
+config.json
+sessions.json
+state.json
+seen_ids.json
+inbox.jsonl
+inbox.jsonl.*
+daemon.log
+daemon.pid
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
