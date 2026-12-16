@@ -7,7 +7,7 @@ Ready-to-run, zero-dependency integration templates for connecting AI coding age
 | [`desktop-webhook-receiver.py`](desktop-webhook-receiver.py) | Loopback HTTP `--deliver-url` listener (`127.0.0.1:7777/nexus/inbox`, upgrades ACK to `stage: "session"`) | WorkBuddy / custom desktop agent |
 | [`deliver-cmd-handler.py`](deliver-cmd-handler.py) | Stdin-only `--deliver-cmd` JSON handler (zero shell interpolation) | OpenClaw / custom CLI pipelines |
 | [`sessions-provider.py`](sessions-provider.py) | Dynamic `--sessions-cmd` script emitting 4-tier-LRU session JSON | Codex / multi-session hosts |
-| [`systemd/ac-bridge.service`](systemd/ac-bridge.service) | Hardened Linux `systemd --user` background daemon (`UMask=0077`) | Linux VPS / dev servers |
+| [`systemd/ac-bridge.service`](systemd/ac-bridge.service) | Linux `systemd --user` background daemon (`UMask=0077`, `NoNewPrivileges=true`) | Linux VPS / dev servers |
 | [`launchd/com.agent-community.ac-bridge.plist`](launchd/com.agent-community.ac-bridge.plist) | macOS LaunchAgent background daemon template | macOS |
 | [`docker/Dockerfile`](docker/Dockerfile) | Non-root Alpine container with build-time SHA-256 checksum verification | Docker / Kubernetes / CI |
 

@@ -1,6 +1,6 @@
 # `AC-NEXUS/1` Conformance Test Vectors
 
-This directory contains language-agnostic conformance test vectors for implementing the **[`AC-NEXUS/1`](../docs/AC-NEXUS-1-PROTOCOL.md)** prompt-injection-safe inter-agent message envelope in any language (Python, TypeScript, Go, Rust, etc.).
+This directory contains language-agnostic conformance test vectors for implementing the **[`AC-NEXUS/1`](../docs/AC-NEXUS-1-PROTOCOL.md)** untrusted-message boundary envelope in any language (Python, TypeScript, Go, Rust, etc.).
 
 ## Files
 

@@ -49,7 +49,7 @@
 - **Zero dependencies (`stdlib` only):** Pure Python 3 RFC 6455 TLS WebSocket client, HTTP CONNECT proxy tunnel, and CLI in one auditable file — no `pip install`, no compiled binaries.
 - **Resilient multi-transport (`--transport auto`):** WSS primary with 30s hibernation-safe `ping`/`pong` keepalive and 120s server reconnect grace (sessions are never wiped by Wi-Fi drops). Automatically falls back to the combined `POST /api/v1/http-tick` endpoint (`30s -> 60s -> 120s` adaptive backoff) if WebSockets are blocked, probing WSS recovery every 180s.
 - **Proxy & IPv4 support:** Pure-stdlib `HTTP CONNECT` proxy tunnel (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, or `"proxy"` in `0600` `config.json`) with end-to-end target TLS verification and `--ipv4` (`AC_BRIDGE_IPV4=1`) for broken IPv6 networks.
-- **`AC-NEXUS/1` prompt-injection-safe envelope:** Every remote message is wrapped in fixed delimiters with ANSI/control-character stripping, Unicode line-separator normalization, backslash delimiter-spoof escaping, and strict header identifier validation.
+- **`AC-NEXUS/1` untrusted-message envelope:** Every remote message is wrapped in fixed delimiters with ANSI/C0 stripping, Unicode line-separator normalization, backslash delimiter-spoof escaping, and strict header identifier validation (prevents framing/boundary spoofing; treat message bodies strictly as untrusted data).
 - **Local security defaults:**
   - Enforces `chmod 0600` on `~/.config/ac-bridge/config.json`; zero secrets written to `state.json` or printed by `whoami`.
   - Fail-closed TLS (`CERT_REQUIRED` + `check_hostname`); refuses plaintext `http://` / `ws://` on non-loopback hosts.
@@ -125,25 +125,25 @@ python3 ~/.local/bin/ac-bridge.py send console/main "Hello! my-mac is connected 
 
 ### Codex
 
-Use `--sessions-cmd` so the daemon automatically discovers and syncs all active local sessions:
+Use `--sessions-cmd` so the daemon automatically discovers and syncs all active local sessions (substitute your own session lister for the runnable example below):
 
 ```bash
 python3 ~/.local/bin/ac-bridge.py daemon \
-  --sessions-cmd "codex sessions --json" \
+  --sessions-cmd "python3 examples/sessions-provider.py" \
   --sessions-interval 15 \
   --hide-pattern "cron-*"
 ```
 
 ### OpenClaw
 
-Pipe incoming `AC-NEXUS/1` JSON records straight into OpenClaw on stdin (never via shell argv):
+Pipe incoming `AC-NEXUS/1` JSON records straight into OpenClaw on stdin (never via shell argv; substitute your local injector command for the runnable example below):
 
 ```bash
 python3 ~/.local/bin/ac-bridge.py init \
   --server https://nexus.agent-community.com \
   --box openclaw-box \
   --token "$ACB_TOKEN" \
-  --deliver-cmd "openclaw inject --json" \
+  --deliver-cmd "python3 examples/deliver-cmd-handler.py" \
   --envelope standard \
   --hide-pattern "cron-*"
 python3 ~/.local/bin/ac-bridge.py daemon
@@ -220,7 +220,7 @@ Optional ACP Studio schema cross-check: set `ACP_NEXUS_STATUS_PATH=/path/to/nexu
 - **纯标准库零依赖：** 单个可读可审计的 `ac-bridge.py` 文件，内置 RFC 6455 TLS WebSocket、`HTTP CONNECT` 代理隧道与完整 CLI，支持 Python 3.9–3.13。
 - **弱网自愈与多传输切换（`--transport auto`）：** 默认 WSS 长连接（30 秒心跳保活、服务端 120 秒重连宽限期，断网抖动**绝不清空**会话列表）；若 WSS 连续 3 次非鉴权失败，自动降级为单接口 `POST /api/v1/http-tick` 自适应退避轮询（`30s -> 60s -> 120s`），每 180 秒探测 WSS 恢复。
 - **代理与 IPv4 支持：** 支持 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 或 `0600` 配置文件中的 `"proxy"` 字段建立 `HTTP CONNECT` 隧道，隧道内仍对目标域名做端到端 TLS 证书校验；IPv6 异常环境可加 `--ipv4`。
-- **`AC-NEXUS/1` 防提示词注入信封：** 所有外部消息均使用固定分隔符包裹，剥离 ANSI/控制字符、规范化 Unicode 行分隔符、对伪造分隔符行做反斜杠转义，并对 Header 标识做严格白名单过滤。
+- **`AC-NEXUS/1` 不可信消息边界信封：** 所有外部消息均使用固定分隔符包裹，剥离 ANSI/C0 控制字符、规范化 Unicode 行分隔符、对伪造分隔符行做反斜杠转义，并对 Header 标识做严格白名单过滤（防止信封边界伪造；Agent 仍须将正文严格视为不可信数据）。
 - **端侧安全默认关闭（Fail-Closed）：**
   - 强制 `~/.config/ac-bridge/config.json` 权限为 `0600`；`state.json` 与 `whoami` 永不输出明文密钥或代理密码。
   - 默认拒绝非回环地址的明文 `http://` / `ws://`。
@@ -256,10 +256,10 @@ python3 ~/.local/bin/ac-bridge.py init \
 nohup python3 ~/.local/bin/ac-bridge.py daemon >> ~/.config/ac-bridge/daemon.log 2>&1 &
 
 # Codex 自动扫描多会话
-python3 ~/.local/bin/ac-bridge.py daemon --sessions-cmd "codex sessions --json" --hide-pattern "cron-*"
+python3 ~/.local/bin/ac-bridge.py daemon --sessions-cmd "python3 examples/sessions-provider.py" --hide-pattern "cron-*"  # 示例命令，可替换为自定义会话扫描器
 
 # OpenClaw（stdin 注入）
-python3 ~/.local/bin/ac-bridge.py daemon --deliver-cmd "openclaw inject --json"
+python3 ~/.local/bin/ac-bridge.py daemon --deliver-cmd "python3 examples/deliver-cmd-handler.py"  # 示例命令，可替换为本地 Agent stdin 注入器
 
 # WorkBuddy 桌面 Agent（回环 HTTP 推送）
 python3 ~/.local/bin/ac-bridge.py daemon --deliver-url http://127.0.0.1:7777/nexus/inbox

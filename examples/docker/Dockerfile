@@ -10,7 +10,7 @@ WORKDIR /app
 
 COPY ac-bridge.py ac-bridge.py.sha256 /app/
 
-# Supply-chain integrity check at image build time
+# Verify checksum matches ac-bridge.py.sha256 at image build time
 RUN sha256sum -c ac-bridge.py.sha256 \
  && chmod 0755 /app/ac-bridge.py
 

@@ -1,7 +1,7 @@
 {
   "protocol": "AC-NEXUS/1",
   "version": "1.0",
-  "description": "Language-agnostic conformance test vectors for AC-NEXUS/1 prompt-injection-safe message envelopes.",
+  "description": "Language-agnostic conformance test vectors for AC-NEXUS/1 untrusted-message boundary envelopes.",
   "roundtrip_vectors": [
     {
       "id": "basic_task_with_reply_to",
