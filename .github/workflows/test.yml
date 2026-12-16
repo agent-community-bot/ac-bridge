@@ -27,15 +27,19 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Verify ac-bridge.py SHA-256 checksum & executable bit
+      - name: Verify SHA-256 checksums & executable bits
         run: |
           test -x ac-bridge.py
+          test -x ac-bridge-mcp.py
           sha256sum -c ac-bridge.py.sha256
+          sha256sum -c ac-bridge-mcp.py.sha256
 
-      - name: Syntax check & CLI help smoke test
+      - name: Syntax check & CLI smoke tests
         run: |
-          python -m py_compile ac-bridge.py tests/test_ac_bridge.py tests/test_conformance.py examples/*.py
+          python -m py_compile ac-bridge.py ac-bridge-mcp.py tests/test_ac_bridge.py tests/test_ac_bridge_mcp.py tests/test_conformance.py examples/*.py
           python ac-bridge.py --help > /dev/null
+          python ac-bridge-mcp.py --help > /dev/null
+          python ac-bridge-mcp.py --version
 
-      - name: Run zero-dependency unit test suite
+      - name: Run zero-dependency unit & conformance test suite
         run: python -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py" -v

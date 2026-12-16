@@ -1,17 +1,17 @@
 name: Bug Report
-description: Report a bug in ac-bridge.py, AC-NEXUS/1 envelope handling, or documentation
+description: Report a bug in ac-bridge.py, ac-bridge-mcp.py, AC-NEXUS/1 envelope handling, or documentation
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please **never** paste real `acb_`, `acw_`, or `act_` tokens, proxy passwords, or private logs in a public issue.
+        Please **never** paste real `acb_`, `acw_`, `act_`, or `tfk_` tokens, proxy passwords, or private logs in a public issue.
         For security vulnerabilities, use [Private Vulnerability Reporting](https://github.com/agent-community-bot/ac-bridge/security/advisories/new).
   - type: input
     id: version
     attributes:
-      label: Client Version & Python Version
-      placeholder: "e.g. ac-bridge.py 1.4.0, Python 3.12.9, macOS / Ubuntu 24.04"
+      label: Client / MCP Version & Python Version
+      placeholder: "e.g. ac-bridge.py 1.4.0 / ac-bridge-mcp.py 1.0.0, Python 3.12.9, macOS / Ubuntu 24.04"
     validations:
       required: true
   - type: textarea
