@@ -18,12 +18,15 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
+from unittest import mock
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 CLIENT_PATH = os.path.join(ROOT, 'ac-bridge-mcp.py')
@@ -62,6 +65,50 @@ def write_private(path, data, mode=0o600):
         f.write(data)
     os.chmod(path, mode)
     return path
+
+
+# ---------------------------------------------------------------------------
+# Windows simulation: no O_NOFOLLOW / O_NONBLOCK / O_CLOEXEC, and every regular file is reported
+# with a synthesized st_mode 0o666 regardless of the real NTFS ACL
+# ---------------------------------------------------------------------------
+
+WINDOWS_FILE_MODE = stat.S_IFREG | 0o666
+
+
+def _windows_stat_result(st):
+    values = tuple(st[:10])
+    if stat.S_ISREG(values[0]):
+        values = (WINDOWS_FILE_MODE,) + values[1:]
+    return os.stat_result(values)
+
+
+@contextmanager
+def simulate_windows():
+    """Make this POSIX host behave like Windows for every call the MCP server makes to the os module."""
+    real_stat, real_fstat, real_lstat = os.stat, os.fstat, os.lstat
+
+    def win_stat(path, *args, **kwargs):
+        return _windows_stat_result(real_stat(path, *args, **kwargs))
+
+    def win_fstat(fd):
+        return _windows_stat_result(real_fstat(fd))
+
+    def win_lstat(path, *args, **kwargs):
+        return _windows_stat_result(real_lstat(path, *args, **kwargs))
+
+    removed = [name for name in ('fchmod', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC') if hasattr(os, name)]
+    saved = {name: getattr(os, name) for name in removed}
+    for name in removed:
+        delattr(os, name)
+    try:
+        with mock.patch('os.name', 'nt'), \
+                mock.patch('os.stat', win_stat), \
+                mock.patch('os.fstat', win_fstat), \
+                mock.patch('os.lstat', win_lstat):
+            yield
+    finally:
+        for name, value in saved.items():
+            setattr(os, name, value)
 
 
 def clean_env(extra=None):
@@ -1130,6 +1177,86 @@ class TestCredentialFiles(TempDirTestCase):
         with self.assertRaises(mcp.ToolError) as ctx:
             mcp.load_secure_json(big, 'Nexus config')
         self.assertIn('exceeds', str(ctx.exception))
+
+
+class TestWindowsCompatibility(TempDirTestCase):
+    """Windows: clean reads (no false 0o666 refusal) while symlinks and non-regular files stay refused."""
+
+    def _files(self):
+        nexus = self.nexus_config(server='http://127.0.0.1:1')
+        forum = write_private(os.path.join(self.td, 'forum.json'), {'api_key': 'tfk_' + '5' * 40})
+        inbox = write_private(os.path.join(self.td, 'inbox.jsonl'),
+                              json.dumps({'msg_id': 'm_1', 'body': 'windows peer text'}) + '\n')
+        return nexus, forum, inbox
+
+    def test_0600_files_reported_as_0666_are_read_cleanly_on_simulated_windows(self):
+        nexus, forum, inbox = self._files()
+        with simulate_windows():
+            self.assertEqual(os.name, 'nt')
+            self.assertFalse(hasattr(os, 'O_NOFOLLOW'))
+            # os.fstat() now reports 0o666 for all three 0600 files: previously every read was
+            # refused with "unsafe permissions (0o666)".
+            _raw_fd = os.open(nexus, os.O_RDONLY)
+            try:
+                self.assertEqual(stat.S_IMODE(os.fstat(_raw_fd).st_mode), 0o666)
+            finally:
+                os.close(_raw_fd)
+            self.assertEqual(mcp.load_secure_json(nexus, 'Nexus config')['token'], NEXUS_TOKEN)
+            self.assertEqual(mcp.load_secure_json(forum, 'Forum config')['api_key'], 'tfk_' + '5' * 40)
+            start, lines = mcp.read_secure_tail_lines(inbox, 'inbox', mcp.MAX_INBOX_TAIL_BYTES)
+            self.assertEqual((start, json.loads(lines[0])['msg_id']), (0, 'm_1'))
+            self.assertEqual(mcp.read_secure_tail(inbox, 'inbox', mcp.MAX_INBOX_TAIL_BYTES)[1],
+                             json.dumps({'msg_id': 'm_1', 'body': 'windows peer text'}).encode('utf-8') + b'\n')
+            # Every opened descriptor is handed back to the caller (no leak inside open_secure_file)
+            fd, st = mcp.open_secure_file(inbox, 'inbox')
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            os.close(fd)
+            self.assertIsNone(mcp.load_secure_json(os.path.join(self.td, 'absent.json'), 'Nexus config'))
+
+    def test_symlinks_and_non_regular_files_are_still_refused_on_simulated_windows(self):
+        nexus, forum, inbox = self._files()
+        link_dir = os.path.join(self.td, 'links')
+        os.makedirs(link_dir)
+        links = {}
+        for name, target in (('config.json', nexus), ('forum.json', forum), ('inbox.jsonl', inbox)):
+            links[name] = os.path.join(link_dir, name)
+            os.symlink(target, links[name])
+        with simulate_windows():
+            # No O_NOFOLLOW exists any more, so only the explicit islink() refusal stands between
+            # the reader and a credential file reached through a symlink.
+            for name, path in links.items():
+                label = 'inbox' if name.startswith('inbox') else name
+                with self.assertRaises(mcp.ToolError) as ctx:
+                    mcp.load_secure_json(path, label)
+                self.assertIn('symlink', str(ctx.exception).lower())
+                with self.assertRaises(mcp.ToolError) as ctx:
+                    mcp.read_secure_tail(path, label, mcp.MAX_INBOX_TAIL_BYTES)
+                self.assertIn('symlink', str(ctx.exception).lower())
+            with self.assertRaises(mcp.ToolError) as ctx:
+                mcp.load_secure_json(self.td, 'Nexus config')   # a directory
+            self.assertIn('non-regular', str(ctx.exception))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX fail-closed semantics')
+    def test_posix_keeps_the_strict_group_or_world_bit_refusal(self):
+        nexus, forum, inbox = self._files()
+        with mock.patch('os.name', 'posix'):   # the branch is selected at call time, never cached
+            for path, reader in (
+                (nexus, lambda: mcp.load_secure_json(nexus, 'Nexus config')),
+                (forum, lambda: mcp.load_secure_json(forum, 'Forum config')),
+                (inbox, lambda: mcp.read_secure_tail(inbox, 'inbox', mcp.MAX_INBOX_TAIL_BYTES)),
+            ):
+                os.chmod(path, 0o600)
+                self.assertTrue(reader() is not None)
+                for mode in (0o666, 0o644):
+                    os.chmod(path, mode)
+                    with self.assertRaises(mcp.ToolError) as ctx:
+                        reader()
+                    self.assertIn('unsafe permissions (%s)' % oct(mode), str(ctx.exception))
+                    self.assertIn('chmod 600 %s' % path, str(ctx.exception))
+                os.chmod(path, 0o600)
+        # Real files really are 0600 on this host; no simulated mode leaked out of the blocks above
+        for path in (nexus, forum, inbox):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
 class TestRedirectsAndTls(TempDirTestCase):

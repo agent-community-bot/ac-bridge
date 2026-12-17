@@ -9,6 +9,7 @@ import os
 import re
 import select
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -16,7 +17,8 @@ import threading
 import time
 import unittest
 import urllib.parse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from unittest import mock
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 CLIENT_PATH = os.path.join(ROOT, 'ac-bridge.py')
@@ -51,6 +53,67 @@ def _read_client_ws_frame(sock):
     if mask is not None:
         payload = ac_bridge._mask_bytes(payload, mask)
     return opcode, payload
+
+
+# ---------------------------------------------------------------------------
+# Windows simulation (the reported P0: os.fchmod does not exist on Windows and every regular
+# file is reported with st_mode 0o666, which crashed `init` and refused every config)
+# ---------------------------------------------------------------------------
+
+WINDOWS_FILE_MODE = stat.S_IFREG | 0o666
+
+
+def _windows_stat_result(st):
+    """What the Windows C runtime reports: every regular file is 0o666 regardless of the NTFS ACL."""
+    values = tuple(st[:10])
+    if stat.S_ISREG(values[0]):
+        values = (WINDOWS_FILE_MODE,) + values[1:]
+    return os.stat_result(values)
+
+
+@contextmanager
+def simulate_windows():
+    """Make this POSIX host behave like Windows for every call the clients make.
+
+    os.name == 'nt', os.fchmod / O_NOFOLLOW / O_NONBLOCK / O_CLOEXEC removed exactly like on
+    Windows (AttributeError if anything still calls them), os.chmod forbidden, and every
+    stat()/fstat()/lstat() of a regular file reporting the synthesized 0o666 mode.
+    """
+    real_stat, real_fstat, real_lstat = os.stat, os.fstat, os.lstat
+
+    def win_stat(path, *args, **kwargs):
+        return _windows_stat_result(real_stat(path, *args, **kwargs))
+
+    def win_fstat(fd):
+        return _windows_stat_result(real_fstat(fd))
+
+    def win_lstat(path, *args, **kwargs):
+        return _windows_stat_result(real_lstat(path, *args, **kwargs))
+
+    removed = [name for name in ('fchmod', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC') if hasattr(os, name)]
+    saved = {name: getattr(os, name) for name in removed}
+    for name in removed:
+        delattr(os, name)
+    try:
+        with mock.patch('os.name', 'nt'), \
+                mock.patch('os.stat', win_stat), \
+                mock.patch('os.fstat', win_fstat), \
+                mock.patch('os.lstat', win_lstat), \
+                mock.patch('os.chmod', side_effect=AssertionError('os.chmod must not be called on Windows')) as chmod_spy:
+            yield chmod_spy
+    finally:
+        for name, value in saved.items():
+            setattr(os, name, value)
+
+
+def _valid_cfg():
+    return {'server': 'https://nexus.agent-community.com', 'token': 'acb_' + 'a' * 24 + '_' + 'b' * 64}
+
+
+def _write_json(path, obj):
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(obj, f)
+    return path
 
 
 class LoopbackWsServer:
@@ -1703,8 +1766,9 @@ class TestAcBridgeReleaseD(unittest.TestCase):
                 self.wfile.write(raw)
 
             def do_GET(self):
-                req_path = urllib.parse.urlsplit(self.path).path
-                if req_path.startswith('/api/v1/agents'):
+                # urlsplit(): a proxied request line is absolute-form (http://host/path), which is
+                # what Linux CI environments that route even loopback through a proxy deliver.
+                if urllib.parse.urlsplit(self.path).path.startswith('/api/v1/agents'):
                     state['agents'] += 1
                     self._send(200, {'workspace_id': 'a' * 24, 'boxes': []})
                 else:
@@ -1825,6 +1889,165 @@ class TestAcBridgeWave3(unittest.TestCase):
             with open(inbox, 'r', encoding='utf-8') as f:
                 self.assertEqual(json.loads(f.read().strip())['msg_id'], 'm_default')
             self.assertFalse(os.path.exists(inbox + '.1'))
+
+
+class TestWindowsCompatibility(unittest.TestCase):
+    """Windows must run cleanly (no os.fchmod, no false 0o666 refusal) while POSIX stays fail-closed."""
+
+    @staticmethod
+    def _leftover_tmp_files(directory):
+        return [name for name in os.listdir(directory) if name.startswith(('.tmp_', '.pid_'))]
+
+    def test_init_write_and_inbox_append_succeed_on_simulated_windows_without_fchmod_or_chmod(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                raw = json.dumps({'workspace_id': 'a' * 24, 'boxes': []}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        httpd = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = os.path.join(td, 'config.json')
+                inbox = os.path.join(td, 'inbox.jsonl')
+                tok = 'acb_' + 'c' * 24 + '_' + 'd' * 64
+                out, err = io.StringIO(), io.StringIO()
+                with simulate_windows() as chmod_spy:
+                    self.assertFalse(hasattr(os, 'fchmod'), 'exact Windows precondition of the reported crash')
+                    self.assertFalse(hasattr(os, 'O_NOFOLLOW'))
+
+                    # `init` = atomic_write_json(config): previously AttributeError: os.fchmod
+                    with redirect_stdout(out), redirect_stderr(err):
+                        rc = ac_bridge.main([
+                            '--config', cfg_path, 'init',
+                            '--server', f'http://127.0.0.1:{httpd.server_address[1]}',
+                            '--token', tok, '--box', 'win-box',
+                        ])
+                    self.assertEqual(rc, 0, err.getvalue())
+                    with open(cfg_path, 'r', encoding='utf-8') as f:
+                        self.assertEqual(json.load(f)['box_alias'], 'win-box')
+                    self.assertIn('Initialized', out.getvalue())
+                    self.assertNotIn('chmod 0600', out.getvalue(), 'Windows must not claim a chmod it cannot do')
+                    # One clear, non-blocking stderr note; icacls is only suggested as text, never executed.
+                    self.assertEqual(err.getvalue().count('icacls'), 1)
+                    self.assertIn(f'icacls "{cfg_path}" /inheritance:r /grant:r "%USERNAME%:F"', err.getvalue())
+
+                    # Config load: previously refused by the false "(st_mode & 0o077) != 0" 0o666 match
+                    self.assertEqual(ac_bridge.load_config(cfg_path)['token'], tok)
+
+                    # Inbox append + rotation: previously AttributeError: os.fchmod
+                    _write_json(inbox, {'msg_id': 'm_old', 'body': 'x' * 64})
+                    ac_bridge.append_inbox_jsonl(inbox, {'msg_id': 'm_new', 'body': 'hello'}, max_bytes=32)
+                    self.assertTrue(os.path.exists(inbox + '.1'), 'rotation still happens on Windows')
+
+                    # Reading the local inbox back through the real subcommand
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = ac_bridge.main(['--config', cfg_path, 'inbox', '--json'])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual([m['msg_id'] for m in json.loads(buf.getvalue())], ['m_new'])
+
+                    # Session state writes (nexus_compat 0600/0644 files) go through the same helper
+                    ac_bridge.atomic_write_json(os.path.join(td, 'state.json'), {'x': 1}, mode=0o600)
+                    ac_bridge.atomic_write_json(os.path.join(td, 'pub.json'), {'x': 1}, mode=0o644)
+                chmod_spy.assert_not_called()
+                self.assertEqual(self._leftover_tmp_files(td), [], 'no temp file may be left behind')
+                # On this real POSIX host the files were still created owner-only by os.open(..., 0o600)/mkstemp
+                self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_config_and_inbox_keep_refusing_symlinks_and_non_regular_files_on_simulated_windows(self):
+        with tempfile.TemporaryDirectory() as td:
+            real = _write_json(os.path.join(td, 'real.json'), _valid_cfg())
+            link = os.path.join(td, 'link.json')
+            os.symlink(real, link)
+            inbox_link = os.path.join(td, 'inbox.jsonl')
+            os.symlink(real, inbox_link)
+
+            with simulate_windows():
+                # Reported as 0o666 (and even a genuinely world-writable 0o666 file) loads cleanly
+                self.assertEqual(ac_bridge.load_config(real)['server'], _valid_cfg()['server'])
+            os.chmod(real, 0o666)
+            with simulate_windows():
+                self.assertEqual(ac_bridge.load_config(real)['token'], _valid_cfg()['token'])
+
+                with self.assertRaises(ac_bridge.BridgeError) as ctx:
+                    ac_bridge.load_config(link)
+                self.assertIn('symlink or junction', str(ctx.exception))
+                with self.assertRaises(ac_bridge.BridgeError) as ctx:
+                    ac_bridge.load_config(td)
+                self.assertIn('non-regular', str(ctx.exception))
+                with self.assertRaises(ac_bridge.BridgeError) as ctx:
+                    ac_bridge.append_inbox_jsonl(inbox_link, {'msg_id': 'm_1'})
+                self.assertIn('symlink', str(ctx.exception))
+                with open(real, 'r', encoding='utf-8') as f:
+                    self.assertEqual(json.load(f)['token'], _valid_cfg()['token'],
+                                     'the symlink target was never written through')
+
+    def test_local_shell_argv_uses_cmd_exe_from_comspec_only_on_windows(self):
+        self.assertEqual(ac_bridge._local_shell_argv('echo hi'), ['/bin/sh', '-c', 'echo hi'])
+        # This host's os.path is posixpath, so Windows absolute-path semantics come from ntpath here.
+        import ntpath
+        comspec = r'C:\Windows\system32\cmd.exe'
+        env = {'ComSpec': comspec, 'SystemRoot': r'C:\Windows'}
+        fallback = os.path.join(r'C:\Windows', 'System32', 'cmd.exe')
+        with mock.patch.dict(os.environ, env, clear=True), simulate_windows(), \
+                mock.patch.object(os.path, 'isabs', ntpath.isabs):
+            self.assertEqual(ac_bridge._local_shell_argv('echo hi'), [comspec, '/c', 'echo hi'])
+            # A relative / PATH-only ComSpec is never trusted (cwd + PATH hijack); SystemRoot is used instead
+            with mock.patch.dict(os.environ, {'ComSpec': 'cmd.exe'}, clear=True):
+                self.assertEqual(ac_bridge._local_shell_argv('echo hi'), [fallback, '/c', 'echo hi'])
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(ac_bridge._local_shell_argv('echo hi'), [fallback, '/c', 'echo hi'])
+        with mock.patch.dict(os.environ, env, clear=True):
+            # POSIX ignores ComSpec entirely
+            self.assertEqual(ac_bridge._local_shell_argv('echo hi'), ['/bin/sh', '-c', 'echo hi'])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX fail-closed semantics')
+    def test_posix_keeps_fchmod_and_refuses_every_group_or_world_bit(self):
+        self.assertEqual(os.name, 'posix')
+        self.assertTrue(hasattr(os, 'fchmod'))
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, 'config.json')
+            inbox = os.path.join(td, 'inbox.jsonl')
+            with mock.patch('os.fchmod', wraps=os.fchmod) as fchmod_spy:
+                ac_bridge.atomic_write_json(cfg_path, _valid_cfg(), mode=0o600)
+                ac_bridge.atomic_write_json(os.path.join(td, 'pub.json'), {'x': 1}, mode=0o644)
+                ac_bridge.append_inbox_jsonl(inbox, {'msg_id': 'm_1'})
+            self.assertEqual(fchmod_spy.call_count, 3, 'every created descriptor is still fchmod-ed on POSIX')
+            self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(inbox).st_mode & 0o777, 0o600)
+            self.assertEqual(ac_bridge.load_config(cfg_path)['token'], _valid_cfg()['token'])
+
+            for mode in (0o644, 0o640, 0o604, 0o666, 0o777):
+                os.chmod(cfg_path, mode)
+                with self.assertRaises(ac_bridge.BridgeError) as ctx:
+                    ac_bridge.load_config(cfg_path)
+                self.assertIn('unsafe permissions (%s)' % oct(mode), str(ctx.exception))
+                self.assertIn('chmod 600 %s' % cfg_path, str(ctx.exception))
+            # Owner-only modes (0700, 0400) carry no group/other bit and stay loadable, as before
+            for mode in (0o700, 0o400):
+                os.chmod(cfg_path, mode)
+                self.assertEqual(ac_bridge.load_config(cfg_path)['token'], _valid_cfg()['token'], oct(mode))
+
+            # Unchanged POSIX behaviour: load_config has never refused a symlinked config file
+            # (only inbox writes do); the structural refusal above is the Windows-only compensation
+            # for the meaningless mode bits there.
+            link = os.path.join(td, 'link.json')
+            os.symlink(cfg_path, link)
+            self.assertEqual(ac_bridge.load_config(link)['token'], _valid_cfg()['token'])
+            with self.assertRaises(ac_bridge.BridgeError) as ctx:
+                ac_bridge.append_inbox_jsonl(link, {'msg_id': 'm_x'})
+            self.assertIn('symlink', str(ctx.exception))
 
 
 

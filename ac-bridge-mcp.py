@@ -258,9 +258,17 @@ def open_secure_file(path, label):
     Refuses symlinks (os.path.islink + os.O_NOFOLLOW), non-regular files (FIFOs, directories,
     devices) and any file readable by group or other ((mode & 0o077) != 0). Returns None when the
     file does not exist. The caller owns the returned descriptor.
+
+    On Windows the permission-bit refusal cannot be applied: the C runtime reports st_mode 0o666
+    (0o444 when read-only) for every regular file regardless of the NTFS ACL, so the POSIX test
+    would only reject valid files. The structural refusals (symlink / junction, non-regular) stay
+    in force there, and O_NOFOLLOW / O_NONBLOCK / O_CLOEXEC are optional by getattr().
     """
     if os.path.islink(path):
         raise ToolError('Refusing to read symlinked %s: %s' % (label, path))
+    isjunction = getattr(os.path, 'isjunction', None)  # Python >= 3.12 (Windows junctions)
+    if isjunction is not None and isjunction(path):
+        raise ToolError('Refusing to read %s through a junction: %s' % (label, path))
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
         fd = os.open(path, flags)
@@ -276,7 +284,7 @@ def open_secure_file(path, label):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ToolError('Refusing to read non-regular %s: %s' % (label, path))
-        if (st.st_mode & 0o077) != 0:
+        if os.name != 'nt' and (st.st_mode & 0o077) != 0:
             raise ToolError('Refusing to read %s with unsafe permissions (%s): %s. Run: chmod 600 %s'
                             % (label, oct(stat.S_IMODE(st.st_mode)), path, path))
         return fd, st

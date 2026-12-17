@@ -444,7 +444,11 @@ def maybe_warn_client_upgrade(latest_version, server_url):
     sys.stderr.write(
         f'[ac-bridge] Newer client available: v{latest_version} (running v{CLIENT_VERSION}). '
         f'Upgrade (keeps config.json & sessions.json): '
-        f'curl -fsSL {base}/clients/ac-bridge.py -o ~/.local/bin/ac-bridge.py && chmod +x ~/.local/bin/ac-bridge.py\n'
+        + (
+            f'curl.exe -fsSL {base}/clients/ac-bridge.py -o "%USERPROFILE%\\ac-bridge.py"\n'
+            if _is_windows() else
+            f'curl -fsSL {base}/clients/ac-bridge.py -o ~/.local/bin/ac-bridge.py && chmod +x ~/.local/bin/ac-bridge.py\n'
+        )
     )
     return True
 
@@ -466,12 +470,49 @@ def _resolve_proxy(args=None, cfg=None):
     return None
 
 
+def _is_windows():
+    """Read os.name at call time (never cached) so the platform branches stay testable."""
+    return os.name == 'nt'
+
+
+def _fchmod_if_available(fd, mode):
+    """Harden a just-created descriptor to `mode` on POSIX; a clean no-op on Windows.
+
+    os.fchmod does not exist on Windows (AttributeError) and os.chmod there only toggles the
+    read-only bit. Files are still created through os.open(..., 0o600) / tempfile.mkstemp, and on
+    Windows access is governed by the NTFS ACL inherited from the user's profile directory instead.
+    """
+    if _is_windows() or not hasattr(os, 'fchmod'):
+        return
+    os.fchmod(fd, mode)
+
+
+def _windows_acl_hint(path):
+    """Honest replacement for the POSIX-only `chmod 600` advice (text only, never executed)."""
+    return f'icacls "{path}" /inheritance:r /grant:r "%USERNAME%:F"'
+
+
+def _local_shell_argv(command):
+    """Operator-configured local command string -> the platform's own shell (always shell=False).
+
+    POSIX keeps `/bin/sh -c` exactly as before. Windows has no /bin/sh, so the same operator
+    command runs through cmd.exe resolved from ComSpec (absolute path only) / SystemRoot, never
+    from PATH or the current directory.
+    """
+    if not _is_windows():
+        return ['/bin/sh', '-c', command]
+    comspec = str(os.environ.get('ComSpec') or '').strip()
+    if os.path.isabs(comspec):
+        return [comspec, '/c', command]
+    return [os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', 'System32', 'cmd.exe'), '/c', command]
+
+
 def atomic_write_json(path, data, mode=0o600):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix='.tmp_', dir=parent)
     try:
-        os.fchmod(fd, mode)
+        _fchmod_if_available(fd, mode)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write('\n')
@@ -498,11 +539,23 @@ def load_config(path):
     if not os.path.exists(path):
         raise BridgeError(f'Config not found: {path}. Run `ac-bridge.py init` first.')
     st = os.stat(path)
-    if (st.st_mode & 0o077) != 0:
-        raise BridgeError(
-            f'Refusing to load config with unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {path}. '
-            f'Run: chmod 600 {path}'
-        )
+    if not _is_windows():
+        # POSIX: fail closed on any group/other permission bit, exactly as before.
+        if (st.st_mode & 0o077) != 0:
+            raise BridgeError(
+                f'Refusing to load config with unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {path}. '
+                f'Run: chmod 600 {path}'
+            )
+    else:
+        # Windows: the C runtime synthesizes st_mode 0o666 (0o444 when read-only) for EVERY regular
+        # file regardless of the real NTFS ACL, so the POSIX bit test can only produce false
+        # refusals. Keep the structural checks instead: no symlinks / junctions / reparse points,
+        # regular files only.
+        isjunction = getattr(os.path, 'isjunction', None)  # Python >= 3.12 (Windows junctions)
+        if os.path.islink(path) or (isjunction is not None and isjunction(path)):
+            raise BridgeError(f'Refusing to load config through a symlink or junction: {path}')
+        if not stat.S_ISREG(st.st_mode):
+            raise BridgeError(f'Refusing to load a non-regular config file: {path}')
     with open(path, 'r', encoding='utf-8') as f:
         cfg = json.load(f)
     if not isinstance(cfg, dict) or not cfg.get('token') or not cfg.get('server'):
@@ -1167,7 +1220,7 @@ def collect_local_sessions(config_dir, include_tmux=True, sessions_cmd=None, hid
     if sessions_cmd and isinstance(sessions_cmd, str) and sessions_cmd.strip():
         try:
             proc = subprocess.run(
-                ['/bin/sh', '-c', sessions_cmd],
+                _local_shell_argv(sessions_cmd),
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -1320,7 +1373,7 @@ def append_inbox_jsonl(inbox_path, record, max_bytes=INBOX_MAX_BYTES):
             rotated = inbox_path + '.1'
             try:
                 os.replace(inbox_path, rotated)
-                if not os.path.islink(rotated):
+                if not _is_windows() and not os.path.islink(rotated):
                     os.chmod(rotated, 0o600)
             except OSError:
                 # Rotation is best-effort: never drop the incoming record because of it.
@@ -1334,7 +1387,7 @@ def append_inbox_jsonl(inbox_path, record, max_bytes=INBOX_MAX_BYTES):
             raise BridgeError(f'Refusing to follow symlink for inbox: {inbox_path}') from exc
         raise
     try:
-        os.fchmod(fd, 0o600)
+        _fchmod_if_available(fd, 0o600)
         f = os.fdopen(fd, 'a', encoding='utf-8')
     except Exception:
         os.close(fd)
@@ -1441,7 +1494,7 @@ def deliver_to_cmd(cmd, payload, timeout=15):
         'NEXUS_REPLY_TO': _safe_header_id(payload.get('reply_to'), ''),
     })
     proc = subprocess.run(
-        ['/bin/sh', '-c', cmd],
+        _local_shell_argv(cmd),
         input=data,
         capture_output=True,
         timeout=timeout,
@@ -2105,6 +2158,15 @@ def cmd_init(args):
     if init_hide:
         cfg['hide_patterns'] = init_hide
     atomic_write_json(cfg_path, cfg, mode=0o600)
+    if _is_windows():
+        # os.fchmod / chmod 600 do not exist on Windows: the file inherits the ACL of its parent
+        # folder. Tell the user once, never block, never shell out (icacls is denied in sandboxes).
+        print(f'Initialized {cfg_path} (workspace={workspace_id}, box={box_alias}, token_tag={token_tag(box_token)})')
+        sys.stderr.write(
+            f'[ac-bridge] Windows: permissions are set by NTFS ACLs, not chmod. To restrict {cfg_path} '
+            f'to your own account run: {_windows_acl_hint(cfg_path)}\n'
+        )
+        return 0
     print(f'Initialized {cfg_path} (chmod 0600, workspace={workspace_id}, box={box_alias}, token_tag={token_tag(box_token)})')
     return 0
 

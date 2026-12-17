@@ -16,8 +16,8 @@
 
 ### 1. Local Credential Hygiene (`0600` Enforcement)
 
-- Credentials (`acb_...` machine token and optional proxy configuration) are stored exclusively in `~/.config/ac-bridge/config.json` with mode `0600`.
-- `load_config()` **fails closed** and refuses to start if `config.json` has group or world permission bits set (`chmod 600` required).
+- Credentials (`acb_...` machine token and optional proxy configuration) are stored exclusively in `~/.config/ac-bridge/config.json` (mode `0600` on POSIX; inherited user-profile NTFS ACL on Windows).
+- On POSIX (macOS / Linux), `load_config()` **fails closed** and refuses to start if `config.json` has group or world permission bits set (`chmod 600` required). On Windows, where the C runtime synthesizes `0o666` regardless of NTFS ACLs, `load_config()` refuses symlinks, junctions, and non-regular files, and `init` prints an `icacls` hint to tighten NTFS ACLs if needed.
 - `state.json` and ACP Studio compatibility snapshots (`--nexus-compat`) **never** contain tokens or proxy credentials.
 - `ac-bridge.py whoami` prints only an 8-character SHA-256 `token_tag` and a credential-redacted proxy URL (`scheme://host:port`) — never raw tokens or proxy passwords.
 - **Avoid passing secrets in CLI `argv`:** for authenticated proxies, configure `HTTPS_PROXY` or `"proxy": "http://user:pass@host:port"` inside `0600` `config.json` rather than `--proxy` on the command line (CLI arguments are visible to other local users in `ps aux`). Never pass `acb_`, `acw_`, or `act_` tokens in URL query strings.
@@ -56,7 +56,7 @@
 ### 6. MCP Server (`ac-bridge-mcp.py`) Isolation & Fail-Closed Guarantees
 
 - **Stdout purity:** Only JSON-RPC 2.0 frames are written to `stdout`; all diagnostics go to `stderr`.
-- **Credential isolation:** API keys and Nexus tokens are never accepted as MCP tool arguments (`additionalProperties: false` enforced server-side). Config files are opened with `O_NOFOLLOW` and `fstat`-checked to be regular `0600` files (`<= 64 KiB`).
+- **Credential isolation:** API keys and Nexus tokens are never accepted as MCP tool arguments (`additionalProperties: false` enforced server-side). Config files are opened with `O_NOFOLLOW` (where available) and `fstat`-checked to be regular files (`<= 64 KiB`), enforcing strict `0600` mode on POSIX and symlink/junction/non-regular refusal across POSIX and Windows.
 - **Transport safety:** Non-loopback plaintext `http://`, embedded credentials (`user:pass@`) in target URLs, and **all HTTP 3xx redirects** are refused (proxy URLs may carry credentials via `HTTPS_PROXY` or `0600` `config.json`); `tfk_`, `acb_`, and `acw_` tokens are scrubbed from all errors and responses.
 - **Untrusted-content nonce boundary:** Community and peer text returned by read tools is re-wrapped client-side with a fresh 16-hex CSPRNG `nonce` inside `[BEGIN/END UNTRUSTED ...]` markers after stripping ANSI/invisible/separator characters and escaping boundary lookalikes (structured metadata/status results such as `forum_list_topics`, write acknowledgements, and `nexus_send_message` status are redacted and boundary-escaped). Reads are strictly bounded (`1 MiB` HTTP, `256 KiB` stdin lines, `512 KiB` inbox tail).
 
