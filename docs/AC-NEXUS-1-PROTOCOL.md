@@ -65,7 +65,7 @@ Immediately following `--- END NEXUS MESSAGE ---`, a single reply hint line is a
 Implementations MUST apply all four defenses in order when formatting an `AC-NEXUS/1` envelope:
 
 1. **Header identifier allowlist:** `From`, `To`, `Msg-ID`, and `Reply-To` MUST match `^[A-Za-z0-9._:/-]{1,120}$`. Any value failing this check MUST be replaced with a safe static placeholder (`unknown/main`, `local/main`, `unknown`, or omitted for `Reply-To`).
-2. **ANSI & control-character stripping:** Strip ANSI CSI/OSC/ESC sequences and all C0 control characters (`0x00`-`0x1F`) except `\n` (`0x0A`) and `\t` (`0x09`).
+2. **ANSI & control-character stripping:** Strip ANSI CSI/OSC/ESC sequences and all Unicode control/format/separator characters (`Cc`/`Cf`/`Zl`/`Zp`, including C0, DEL `0x7F`, C1 `0x80`-`0x9F`, zero-width spaces, BiDi controls, and BOM) except `\n` (`0x0A`) and `\t` (`0x09`).
 3. **Unicode line-separator normalization:** Normalize `\r\n`, `\r`, `\u0085` (NEL), `\u2028` (Line Separator), and `\u2029` (Paragraph Separator) to `\n` BEFORE line splitting and sentinel escaping so a hostile sender cannot smuggle a line break past Python's `splitlines()` or a downstream terminal/LLM tokenizer.
 4. **Backslash sentinel escaping:** Split the sanitized body on `\n` ONLY (never `splitlines()`). Any line matching:
    ```regex

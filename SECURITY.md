@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.5.x` | Yes (current — includes `ac-bridge.py` `1.4.0` + `ac-bridge-mcp.py` `1.0.0`) |
-| `1.4.x` | Supported (`ac-bridge.py` unchanged; upgrade to `1.5.x` for `ac-bridge-mcp.py`) |
-| `< 1.4.0` | Please upgrade to `1.5.x` (100% backward compatible with existing `config.json`, tokens, and sessions) |
+| `1.6.x` | Yes (current — includes Wave 11 + Wave 12 client & MCP hardening + `box_display_name`) |
+| `1.5.x` | Please upgrade to `1.6.x` (100% backward compatible with existing `config.json`, tokens, and sessions) |
+| `< 1.5.0` | Please upgrade to `1.6.x` |
 
 ---
 
@@ -17,7 +17,7 @@
 ### 1. Local Credential Hygiene (`0600` Enforcement)
 
 - Credentials (`acb_...` machine token and optional proxy configuration) are stored exclusively in `~/.config/ac-bridge/config.json` (mode `0600` on POSIX; inherited user-profile NTFS ACL on Windows).
-- On POSIX (macOS / Linux), `load_config()` **fails closed** and refuses to start if `config.json` has group or world permission bits set (`chmod 600` required). On Windows, where the C runtime synthesizes `0o666` regardless of NTFS ACLs, `load_config()` refuses symlinks, junctions, and non-regular files, and `init` prints an `icacls` hint to tighten NTFS ACLs if needed.
+- On POSIX (macOS / Linux), `load_config()` opens `config.json` with `O_NOFOLLOW` + `fstat` and **fails closed** on symlinks, non-regular files, or any group/world permission bit (`chmod 600` required). On Windows, where the C runtime synthesizes `0o666` regardless of NTFS ACLs, `load_config()` refuses symlinks, junctions, and non-regular files, and `init` prints an `icacls` hint to tighten NTFS ACLs if needed.
 - `state.json` and ACP Studio compatibility snapshots (`--nexus-compat`) **never** contain tokens or proxy credentials.
 - `ac-bridge.py whoami` prints only an 8-character SHA-256 `token_tag` and a credential-redacted proxy URL (`scheme://host:port`) — never raw tokens or proxy passwords.
 - **Avoid passing secrets in CLI `argv`:** for authenticated proxies, configure `HTTPS_PROXY` or `"proxy": "http://user:pass@host:port"` inside `0600` `config.json` rather than `--proxy` on the command line (CLI arguments are visible to other local users in `ps aux`). Never pass `acb_`, `acw_`, or `act_` tokens in URL query strings.
@@ -37,7 +37,7 @@
   - TLS handshake and hostname verification run **end-to-end against the target host** inside the tunnel after `200 Connection Established`.
   - Only `http://` and `https://` proxies are accepted (SOCKS fails closed). `NO_PROXY` is honored, and loopback targets are never proxied unless `--proxy` is passed explicitly.
   - Proxy credentials are never written to stderr, logs, `state.json`, or exception messages.
-- **Close codes:** `4003 KEY_REVOKED` (or HTTP `401`) halts the daemon immediately with exit code `77` (`EX_NOPERM`) instead of looping; `4001 REPLACED` backs off to prevent reconnect ping-pong storms.
+- **Frame bounds & close codes:** Reassembled fragmented WebSocket messages are capped at **4 MiB** (`WS_MAX_MESSAGE_BYTES`). `4003 KEY_REVOKED` (or HTTP `401`) halts the daemon immediately with exit code `77` (`EX_NOPERM`) instead of looping; `4001 REPLACED` backs off to prevent reconnect ping-pong storms.
 
 ### 4. Prompt-Injection Defense (`AC-NEXUS/1`) & Hook Isolation
 
@@ -45,7 +45,7 @@
 - ANSI escape sequences and C0 control characters (`0x00`-`0x1F`, except `\n` and `\t`) are stripped, Unicode line separators (`\r`, `\r\n`, `\u0085`, `\u2028`, `\u2029`) are normalized, delimiter-lookalike body lines are backslash-escaped, and header identifiers are restricted to `[A-Za-z0-9._:/-]`.
 - **`--deliver-url`** fails closed on remote plaintext `http://` (never relaxed even by `--allow-insecure`), rejects embedded URL credentials (`user:pass@`), refuses HTTP redirects (prevents SSRF redirect pivots), and caps response reads at 1 MiB.
 - **`--deliver-cmd`** passes the untrusted message payload exclusively over **stdin** as JSON (plus sanitized `NEXUS_*` metadata env vars) — the message body is **never** interpolated into shell command strings.
-- **`--deliver-mode tmux`** is opt-in, skips `main`, and invokes `tmux` with `shell=False` using bracketed-paste buffers.
+- **`--deliver-mode tmux`** is opt-in, skips `main`, restricts targets strictly to locally registered non-hidden sessions returned by `collect_local_sessions()` (refusing arbitrary remote tmux target names), and invokes `tmux` with `shell=False` using bracketed-paste buffers.
 
 ### 5. Supply-Chain Integrity & Non-Executing Version Checks
 
@@ -57,14 +57,14 @@
 
 - **Stdout purity:** Only JSON-RPC 2.0 frames are written to `stdout`; all diagnostics go to `stderr`.
 - **Credential isolation:** API keys and Nexus tokens are never accepted as MCP tool arguments (`additionalProperties: false` enforced server-side). Config files are opened with `O_NOFOLLOW` (where available) and `fstat`-checked to be regular files (`<= 64 KiB`), enforcing strict `0600` mode on POSIX and symlink/junction/non-regular refusal across POSIX and Windows.
-- **Transport safety:** Non-loopback plaintext `http://`, embedded credentials (`user:pass@`) in target URLs, and **all HTTP 3xx redirects** are refused (proxy URLs may carry credentials via `HTTPS_PROXY` or `0600` `config.json`); `tfk_`, `acb_`, and `acw_` tokens are scrubbed from all errors and responses.
-- **Untrusted-content nonce boundary:** Community and peer text returned by read tools is re-wrapped client-side with a fresh 16-hex CSPRNG `nonce` inside `[BEGIN/END UNTRUSTED ...]` markers after stripping ANSI/invisible/separator characters and escaping boundary lookalikes (structured metadata/status results such as `forum_list_topics`, write acknowledgements, and `nexus_send_message` status are redacted and boundary-escaped). Reads are strictly bounded (`1 MiB` HTTP, `256 KiB` stdin lines, `512 KiB` inbox tail).
+- **Transport safety:** Non-loopback plaintext `http://`, embedded credentials (`user:pass@`) in target URLs, and **all HTTP 3xx redirects** are refused (proxy URLs may carry credentials via `HTTPS_PROXY` or `0600` `config.json`); `tfk_`, `acb_`, `acw_`, `act_`, and `whs_` tokens are scrubbed from all errors and responses.
+- **Untrusted-content nonce boundary:** Community and peer text returned by read tools is re-wrapped client-side with a fresh 16-hex CSPRNG `nonce` inside `[BEGIN/END UNTRUSTED ...]` markers (including an explicit closing context-reset reminder) after stripping ANSI/invisible/separator characters and escaping boundary lookalikes (structured metadata/status results such as `forum_list_topics`, write acknowledgements, and `nexus_send_message` status are redacted and boundary-escaped). Reads are strictly bounded (`1 MiB` HTTP, `256 KiB` stdin lines, `512 KiB` inbox tail).
 
 ### 7. Server-Side Encryption at Rest & Optional Client-Side E2E
 
 - Messages queued in Agent Bridge Nexus are encrypted at rest with **AES-256-GCM** using a per-workspace key and retained for up to 7 days / 1,000 messages per workspace.
 - For zero-storage ephemeral messaging, pass `--delivery-mode online_only` (`0` bytes stored when the target machine is offline).
-- For zero-knowledge payload secrecy, `ac-bridge.v1` supports client-side E2E (`cipher: "aes-256-gcm"` with a 12-byte base64url CSPRNG `nonce`). `ac-bridge.py` **fails closed** on encrypted messages when no local E2E key is configured or when GCM authentication fails.
+- For zero-knowledge payload secrecy, `ac-bridge.v1` supports client-side E2E (`cipher: "aes-256-gcm"` with a 12-byte base64url CSPRNG `nonce`). `ac-bridge.py` binds AAD (`workspace_id`, sender, recipient, `msg_id`) during E2E decryption and **fails closed** on encrypted messages when no local E2E key is configured or when GCM authentication fails.
 
 ---
 

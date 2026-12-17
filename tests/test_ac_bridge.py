@@ -1,3 +1,4 @@
+import argparse
 import base64
 import errno
 import hashlib
@@ -10,11 +11,13 @@ import re
 import select
 import socket
 import stat
+import subprocess
 import struct
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 import urllib.parse
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -2039,16 +2042,459 @@ class TestWindowsCompatibility(unittest.TestCase):
                 os.chmod(cfg_path, mode)
                 self.assertEqual(ac_bridge.load_config(cfg_path)['token'], _valid_cfg()['token'], oct(mode))
 
-            # Unchanged POSIX behaviour: load_config has never refused a symlinked config file
-            # (only inbox writes do); the structural refusal above is the Windows-only compensation
-            # for the meaningless mode bits there.
+            # Wave 12 P2 hardened POSIX load_config too (O_NOFOLLOW + fstat, TOCTOU-safe): a symlinked
+            # config file is now refused on BOTH platforms, superseding the earlier "POSIX never refused
+            # links" behaviour; the Windows-only branch above stays the compensation for the meaningless
+            # mode bits there (junction / reparse-point refusal).
             link = os.path.join(td, 'link.json')
             os.symlink(cfg_path, link)
-            self.assertEqual(ac_bridge.load_config(link)['token'], _valid_cfg()['token'])
+            with self.assertRaises(ac_bridge.BridgeError) as ctx:
+                ac_bridge.load_config(link)
+            self.assertIn('symbolic link', str(ctx.exception))
             with self.assertRaises(ac_bridge.BridgeError) as ctx:
                 ac_bridge.append_inbox_jsonl(link, {'msg_id': 'm_x'})
             self.assertIn('symlink', str(ctx.exception))
 
+
+
+class TestWave12DisplayNameAndHardening(unittest.TestCase):
+    """Wave 12 §1.5 (P2 hardening) + §2.5 (display_name) for ac-bridge.py."""
+
+    def test_sanitize_untrusted_text_strips_c1_zwsp_bidi_and_keeps_newlines(self):
+        # C1 8-bit CSI / OSD, DEL, ZWSP, BiDi RLO, BOM are all removed; real text + \n / \t survive
+        dirty = 'a\u009bb\u009dc\x7fd\u200be\u202ef\ufeffg\ttab\nline'
+        self.assertEqual(ac_bridge.sanitize_untrusted_text(dirty), 'abcdefg\ttab\nline')
+        # ANSI escapes are still stripped
+        self.assertEqual(ac_bridge.sanitize_untrusted_text('\x1b[31mred\x1b[0m'), 'red')
+        # Line separators still fold to "\n" so sentinel escaping keeps working
+        self.assertEqual(ac_bridge.sanitize_untrusted_text('a\u2028b\u2029c\u0085d\re'), 'a\nb\nc\nd\ne')
+
+    def test_id_regexes_use_fullmatch_and_reject_trailing_newline(self):
+        # "$" would match BEFORE a trailing newline; \Z + fullmatch never does.
+        # A trailing newline is stripped BEFORE the fullmatch, so it can never reach a header; an
+        # embedded newline fails the fullmatch outright.
+        self.assertEqual(ac_bridge._safe_header_id('dev-mac/coder\n'), 'dev-mac/coder')
+        self.assertNotIn('\n', ac_bridge._safe_header_id('dev-mac/coder\n'))
+        self.assertEqual(ac_bridge._safe_header_id('dev-mac/coder'), 'dev-mac/coder')
+        self.assertEqual(ac_bridge._safe_header_id('box\nX-Injected: 1'), 'invalid')
+        self.assertIsNone(ac_bridge._BOX_TOKEN_RE.fullmatch('acb_' + 'a' * 24 + '_' + 'b' * 64 + '\n'))
+        self.assertIsNotNone(ac_bridge._BOX_TOKEN_RE.fullmatch('acb_' + 'a' * 24 + '_' + 'b' * 64))
+        self.assertIsNone(ac_bridge._TMUX_TARGET_RE.fullmatch('session\nother'))
+        self.assertEqual(ac_bridge._safe_header_id('x' * 121), 'invalid')
+
+    def test_envelope_headers_never_carry_injected_lines(self):
+        wrapped = ac_bridge.format_nexus_envelope('box\nEVIL', 'x\r\ny', 'id\nX-Injected: 1', 'body')
+        self.assertIn('From: unknown/main', wrapped)
+        self.assertIn('To: local/main', wrapped)
+        self.assertIn('Msg-ID: unknown', wrapped)
+        self.assertNotIn('X-Injected', wrapped)
+        self.assertNotIn('EVIL', wrapped)
+
+    def test_sanitize_display_name_matches_server_rules(self):
+        f = ac_bridge.sanitize_display_name
+        self.assertEqual(f('小\u200b嘟\u202e名'), '小嘟名')
+        self.assertEqual(f('  a \t b\n  c '), 'a b c')
+        self.assertEqual(f('x' * 41), 'x' * 40)
+        self.assertEqual(f('嘟' * 40), '嘟' * 40)
+        self.assertEqual(f('😀' * 40), '😀' * 40)  # 160 bytes exactly
+        self.assertEqual(f(''), '')
+        self.assertEqual(f(None), '')
+        self.assertEqual(f(7), '')
+        self.assertEqual(f('\u202e\u202e'), '')
+
+    def test_normalize_session_item_whitelist_ignores_unknown_keys_and_accepts_display_name(self):
+        # Old behaviour preserved: unknown keys are ignored (a roster carrying display_name never breaks it)
+        entry = ac_bridge._normalize_session_item({'name': 'coder', 'status': 'busy', 'evil': 'x', 'display_name_hack': 'y'}, 1000)
+        self.assertNotIn('evil', entry)
+        self.assertNotIn('display_name_hack', entry)
+        self.assertNotIn('display_name', entry)
+        # New whitelist entry: display_name (sanitized)
+        entry = ac_bridge._normalize_session_item({'name': 'coder', 'status': 'busy', 'display_name': '代码\u202e助手'}, 1000)
+        self.assertEqual(entry['display_name'], '代码助手')
+        entry = ac_bridge._normalize_session_item({'name': 'coder', 'display_name': '\u202e'}, 1000)
+        self.assertNotIn('display_name', entry)
+
+    def test_resolve_box_display_name_precedence_cli_env_config(self):
+        args = argparse.Namespace(box_display_name=None)
+        self.assertEqual(ac_bridge._resolve_box_display_name(args, None, environ={}), '')
+        self.assertEqual(ac_bridge._resolve_box_display_name(args, {'box_display_name': ' 小嘟 '}, environ={}), '小嘟')
+        self.assertEqual(
+            ac_bridge._resolve_box_display_name(args, {'box_display_name': 'cfg'}, environ={'NEXUS_BOX_DISPLAY_NAME': 'env-name'}),
+            'env-name',
+        )
+        cli = argparse.Namespace(box_display_name='cli-name')
+        self.assertEqual(ac_bridge._resolve_box_display_name(cli, {'box_display_name': 'cfg'}, environ={'NEXUS_BOX_DISPLAY_NAME': 'env'}), 'cli-name')
+
+    def test_peers_renders_display_name_but_send_keeps_exact_address(self):
+        self.assertEqual(ac_bridge.peer_label('小嘟', 'dev-mac/coder'), '小嘟 (dev-mac/coder)')
+        self.assertEqual(ac_bridge.peer_label('', 'dev-mac/coder'), 'dev-mac/coder')
+        self.assertEqual(ac_bridge.peer_label(None, 'dev-mac/coder'), 'dev-mac/coder')
+        self.assertEqual(ac_bridge.peer_label('dev-mac/coder', 'dev-mac/coder'), 'dev-mac/coder')
+        self.assertEqual(ac_bridge.peer_label('\u202e', 'dev-mac/coder'), 'dev-mac/coder')
+        # cmd_send always posts the exact <box>/<session> target
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, 'config.json')
+            captured = {}
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    captured['path'] = self.path
+                    captured['body'] = json.loads(self.rfile.read(int(self.headers['Content-Length'] or 0)) or b'{}')
+                    self.send_response(201)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+
+                def log_message(self, *_a):
+                    pass
+
+            httpd = http.server.HTTPServer(('127.0.0.1', 0), _Handler)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            ac_bridge.atomic_write_json(cfg_path, {
+                'server': f'http://127.0.0.1:{httpd.server_port}', 'workspace_id': 'c' * 24, 'box_alias': 'dev-mac',
+                'token': 'acb_' + 'c' * 24 + '_' + 'd' * 64, 'box_display_name': '小嘟',
+            }, mode=0o600)
+            try:
+                rc = ac_bridge.main(['--config', cfg_path, 'send', 'dev-mac/coder', 'hello'])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured['path'], '/api/v1/send')
+            self.assertEqual(captured['body']['to'], 'dev-mac/coder')
+            self.assertEqual(captured['body']['body'], 'hello')
+
+    def test_build_acp_studio_state_passes_display_names_through(self):
+        local = [{'name': 'coder', 'status': 'idle', 'tool': 'codex', 'display_name': '小嘟 coder'}]
+        roster = [{'box': 'dev-mac', 'online': True, 'display_name': '小嘟', 'sessions': [{'name': 'coder', 'status': 'busy', 'display_name': '代码助手'}]}]
+        state = ac_bridge.build_acp_studio_state('w', 'dev-mac', local, roster, now_sec=1000)
+        self.assertEqual(state['local_sessions'][0]['display_name'], '小嘟 coder')
+        self.assertEqual(state['peers']['boxes'][0]['display_name'], '小嘟')
+        self.assertEqual(state['peers']['agents'][0]['display_name'], '代码助手')
+        self.assertEqual(state['peers']['agents'][0]['address'], 'dev-mac/coder')
+        # No display name -> key absent (additive, schema-compatible)
+        plain = ac_bridge.build_acp_studio_state('w', 'dev-mac', [], [{'box': 'b', 'sessions': [{'name': 's'}]}])
+        self.assertNotIn('display_name', plain['peers']['boxes'][0])
+        self.assertNotIn('display_name', plain['peers']['agents'][0])
+
+    def test_sync_payload_includes_box_display_name_only_when_configured(self):
+        cfg = {'server': 'http://127.0.0.1:9', 'token': 'acb_' + 'c' * 24 + '_' + 'd' * 64, 'box_alias': 'b'}
+        d0 = ac_bridge.BridgeDaemon(cfg, '/tmp', transport='http')
+        self.assertEqual(d0._sync_body([{'name': 'main'}]), {'sessions': [{'name': 'main'}]})
+        self.assertEqual(d0._sync_body([{'name': 'main'}], ws=True), {'type': 'sync', 'sessions': [{'name': 'main'}]})
+        d1 = ac_bridge.BridgeDaemon({**cfg, 'box_display_name': '小嘟'}, '/tmp', transport='http')
+        self.assertEqual(d1._sync_body([], ws=True), {'type': 'sync', 'sessions': [], 'box_display_name': '小嘟'})
+        d2 = ac_bridge.BridgeDaemon(cfg, '/tmp', transport='http', box_display_name_args=argparse.Namespace(box_display_name='CLI 名'))
+        self.assertEqual(d2.box_display_name, 'CLI 名')
+
+    def test_tmux_delivery_uses_ephemeral_isolated_buffer_and_rejects_bad_targets(self):
+        calls = []
+        real_run = subprocess.run
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0)
+
+        subprocess.run = fake_run
+        try:
+            ac_bridge.deliver_to_tmux('dev:1.0', 'hello')
+        finally:
+            subprocess.run = real_run
+        self.assertEqual(calls[0][:3], ['tmux', 'load-buffer', '-b'])
+        self.assertTrue(calls[0][3].startswith('ac-bridge-'), 'ephemeral named buffer')
+        self.assertIn('-d', calls[1], 'paste-buffer deletes the buffer')
+        self.assertEqual(calls[1][calls[1].index('-b') + 1], calls[0][3])
+        delete_idx = next(i for i, c in enumerate(calls) if c[:2] == ['tmux', 'delete-buffer'])
+        send_idx = next(i for i, c in enumerate(calls) if c[:2] == ['tmux', 'send-keys'])
+        self.assertLess(delete_idx, send_idx, 'buffer is deleted right after the paste, before Enter is sent')
+        with self.assertRaises(ac_bridge.BridgeError):
+            ac_bridge.deliver_to_tmux('bad\ntarget', 'hello')
+
+    def test_tmux_delivery_refuses_unregistered_session_and_falls_back_to_inbox(self):
+        """Wave 12 P1-1 (Red-Team P2-3): `to_session` is REMOTE input, so a live paste is allowed ONLY for
+        a session this operator registered locally. Anything else is never injected and still lands
+        durably in inbox.jsonl."""
+        calls = []
+        real_run, real_collect = subprocess.run, ac_bridge.collect_local_sessions
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            # `tmux list-panes` succeeds with no live panes -> the allow-list is exactly sessions.json.
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+
+        def paste_cmds():
+            return [c for c in calls if c[:2] in (['tmux', 'load-buffer'], ['tmux', 'paste-buffer'], ['tmux', 'send-keys'])]
+
+        def inbox_records(td):
+            with open(os.path.join(td, 'inbox.jsonl'), 'r', encoding='utf-8') as f:
+                return [json.loads(line) for line in f]
+
+        subprocess.run = fake_run
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                with open(os.path.join(td, 'sessions.json'), 'w', encoding='utf-8') as f:
+                    json.dump([{'name': 'dev', 'tool': 'claude'}], f)
+                seen = ac_bridge.SeenIdStore(os.path.join(td, 'seen_ids.json'))
+
+                def deliver(msg_id, to_session):
+                    with redirect_stderr(io.StringIO()):
+                        return ac_bridge.handle_incoming_message(
+                            {'msg_id': msg_id, 'from_box': 'remote', 'from_session': 'a1',
+                             'to_session': to_session, 'kind': 'task', 'body': 'hello'},
+                            td, seen, deliver_mode='tmux',
+                        )
+
+                # 1. An unregistered (or injection-shaped) target is refused BEFORE any tmux paste command.
+                self.assertEqual(deliver('m_refuse_1', 'root-shell'), 'inbox')
+                self.assertEqual(deliver('m_refuse_2', 'dev; rm -rf /'), 'inbox')
+                self.assertEqual(paste_cmds(), [], 'an unregistered target must never reach load-buffer/paste-buffer/send-keys')
+                self.assertTrue(any(c[:2] == ['tmux', 'list-panes'] for c in calls), 'the allow-list is rebuilt from the live local roster')
+                refused = inbox_records(td)
+                self.assertEqual([r['msg_id'] for r in refused], ['m_refuse_1', 'm_refuse_2'])
+                self.assertTrue(all(r['delivered_via'] == [] and r['ack_stage'] == 'inbox' for r in refused), 'refused messages are never lost')
+
+                # 2. A session the operator DID register is allowed through (allow-list, not a blanket block).
+                self.assertEqual(deliver('m_allow_1', 'dev'), 'session')
+                pasted = paste_cmds()
+                self.assertEqual([c[:2] for c in pasted], [['tmux', 'load-buffer'], ['tmux', 'paste-buffer'], ['tmux', 'send-keys']])
+                self.assertEqual([c[c.index('-t') + 1] for c in pasted if '-t' in c], ['dev', 'dev'])
+                allowed = inbox_records(td)[-1]
+                self.assertEqual((allowed['msg_id'], allowed['delivered_via'], allowed['ack_stage']), ('m_allow_1', ['tmux'], 'session'))
+
+                # 3. Fail-closed: ANY failure while building the allow-list refuses the live paste.
+                calls.clear()
+
+                def broken_collect(*_a, **_k):
+                    raise OSError('roster unavailable')
+
+                ac_bridge.collect_local_sessions = broken_collect
+                self.assertEqual(deliver('m_roster_fail', 'dev'), 'inbox')
+                self.assertEqual(paste_cmds(), [], 'a roster failure must never degrade into a live paste')
+                self.assertEqual(inbox_records(td)[-1]['msg_id'], 'm_roster_fail')
+        finally:
+            ac_bridge.collect_local_sessions = real_collect
+            subprocess.run = real_run
+
+    def test_tmux_delivery_refuses_hidden_sessions_and_hide_pattern_matches(self):
+        """Wave 12 v2 (P3): a session the operator hid (sessions.json `hidden: true`) or that a hide
+        pattern matches stays in the roster only to be flagged; it must never receive a live paste."""
+        calls = []
+        real_run = subprocess.run
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+
+        def paste_cmds():
+            return [c for c in calls if c[:2] in (['tmux', 'load-buffer'], ['tmux', 'paste-buffer'], ['tmux', 'send-keys'])]
+
+        subprocess.run = fake_run
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                with open(os.path.join(td, 'sessions.json'), 'w', encoding='utf-8') as f:
+                    json.dump([
+                        {'name': 'dev', 'tool': 'claude'},
+                        {'name': 'secret-root', 'tool': 'shell', 'hidden': True},
+                        {'name': 'cron-worker', 'tool': 'shell'},
+                    ], f)
+                seen = ac_bridge.SeenIdStore(os.path.join(td, 'seen_ids.json'))
+
+                def deliver(msg_id, to_session):
+                    with redirect_stderr(io.StringIO()):
+                        return ac_bridge.handle_incoming_message(
+                            {'msg_id': msg_id, 'from_box': 'remote', 'from_session': 'a1',
+                             'to_session': to_session, 'kind': 'task', 'body': 'hello'},
+                            td, seen, deliver_mode='tmux', hide_patterns=['cron-*'],
+                        )
+
+                # Hidden via the sessions.json flag AND via a hide pattern: both refused -> durable inbox.
+                self.assertEqual(deliver('m_hidden_1', 'secret-root'), 'inbox')
+                self.assertEqual(deliver('m_hidden_2', 'cron-worker'), 'inbox')
+                self.assertEqual(paste_cmds(), [], 'a hidden session must never receive a live tmux paste')
+                with open(os.path.join(td, 'inbox.jsonl'), 'r', encoding='utf-8') as f:
+                    records = [json.loads(line) for line in f]
+                self.assertEqual([r['msg_id'] for r in records], ['m_hidden_1', 'm_hidden_2'])
+                self.assertTrue(all(r['delivered_via'] == [] and r['ack_stage'] == 'inbox' for r in records),
+                                'refused messages are never lost')
+
+                # A visible session on the very same roster is still allowed through (allow-list, not a blanket block).
+                self.assertEqual(deliver('m_visible', 'dev'), 'session')
+                self.assertEqual([c[c.index('-t') + 1] for c in paste_cmds() if '-t' in c], ['dev', 'dev'])
+        finally:
+            subprocess.run = real_run
+
+    def test_stderr_logs_strip_ansi_escapes_from_untrusted_msg_id_target_and_exceptions(self):
+        """Wave 12 P1-1 (Red-Team P2-3): msg_id, the tmux target and the exceptions that embed them are
+        REMOTE data that ends up on the operator's terminal -> every such stderr line goes through
+        `_log_safe` (no ANSI / OSC / control / BiDi escapes, no forged extra log lines, length-capped)."""
+        esc = '\x1b'
+        hostile = (
+            'a' + esc + '[31mb' + esc + '[0m'            # CSI SGR
+            + esc + ']52;c;evil\x07c'                    # OSC 52 (clipboard write), BEL-terminated
+            + esc + ']0;pwn' + esc + '\\d'               # OSC 0 (window title), ST-terminated
+            + '\u009be\u202ef\u200bg\x7fh\ni\tj'         # C1 CSI, BiDi RLO, ZWSP, DEL, LF, TAB
+        )
+        # 1. The primitive: escapes removed, line breaks / tabs folded to one line, capped.
+        self.assertEqual(ac_bridge._log_safe(hostile), 'abcdefgh i j')
+        self.assertEqual(ac_bridge._log_safe(hostile, 4), 'abcd')
+        self.assertEqual(ac_bridge._log_safe(None), '')
+        self.assertEqual(ac_bridge._log_safe(OSError('x' + esc + '[2Jy')), 'xy')
+
+        # 2. The real stderr sites in handle_incoming_message: refused target, msg_id, paste exception.
+        calls = []
+        real_run = subprocess.run
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[:2] == ['tmux', 'list-panes']:
+                return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+            raise OSError('tmux:' + esc + ']0;pwned' + esc + '\\' + ' paste failed' + esc + '[31m')
+
+        subprocess.run = fake_run
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                with open(os.path.join(td, 'sessions.json'), 'w', encoding='utf-8') as f:
+                    json.dump([{'name': 'dev', 'tool': 'claude'}], f)
+                seen = ac_bridge.SeenIdStore(os.path.join(td, 'seen_ids.json'))
+                evil_msg_id = 'm1' + esc + '[2J' + esc + ']52;c;evil\x07' + '\n[ac-bridge] forged log line'
+                evil_target = 'dev' + esc + '[31m'
+                errs = []
+
+                def logged_deliver(msg_id, to_session):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        stage = ac_bridge.handle_incoming_message(
+                            {'msg_id': msg_id, 'from_box': 'remote', 'from_session': 'a1',
+                             'to_session': to_session, 'kind': 'task', 'body': 'hello'},
+                            td, seen, deliver_mode='tmux',
+                        )
+                    errs.append(err.getvalue())
+                    return stage, err.getvalue()
+
+                # a) Unregistered target carrying an escape -> refused; target + msg_id rendered inert.
+                stage, err = logged_deliver(evil_msg_id, evil_target)
+                self.assertEqual(stage, 'inbox')
+                self.assertIn('[ac-bridge] Refused tmux delivery for m1 [ac-bridge] forged log line', err)
+                self.assertIn("unregistered session 'dev'", err)
+                self.assertIn('; falling back to inbox', err)
+                # b) Registered target but the paste raises -> the exception text is rendered inert too.
+                stage, err = logged_deliver('m2', 'dev')
+                self.assertEqual(stage, 'inbox')
+                self.assertIn('[ac-bridge] tmux delivery failed for m2 (dev): tmux: paste failed', err)
+                # Both paths: exactly ONE log line each, and not a single escape / control byte on stderr.
+                self.assertEqual(len(errs), 2)
+                for err in errs:
+                    self.assertEqual(err.count('\n'), 1, 'a remote sender must not forge extra [ac-bridge] log lines')
+                    self.assertTrue(err.endswith('\n'))
+                    for ch in err.rstrip('\n'):  # the single trailing "\n" is the log line's own terminator
+                        self.assertNotIn(unicodedata.category(ch), ('Cc', 'Cf'), repr(err))
+                        self.assertGreaterEqual(ord(ch), 32, repr(err))
+        finally:
+            subprocess.run = real_run
+
+    def test_ws_fragmented_message_is_capped_at_4_mib(self):
+        chunk = b'x' * (1024 * 1024)
+
+        class FakeSock:
+            def __init__(self, frames):
+                self.data = b''.join(frames)
+                self.pos = 0
+
+            def settimeout(self, _t):
+                pass
+
+            def recv(self, n):
+                if self.pos >= len(self.data):
+                    return b''
+                out = self.data[self.pos:self.pos + n]
+                self.pos += len(out)
+                return out
+
+        def frame(opcode, fin, payload):
+            # Unmasked server->client frame with explicit FIN (encode_ws_frame always sets FIN)
+            head = bytearray([(0x80 if fin else 0x00) | (opcode & 0x0F)])
+            head.append(127)
+            head.extend(struct.pack('>Q', len(payload)))
+            return bytes(head) + payload
+
+        frames = [frame(ac_bridge._OP_TEXT if i == 0 else ac_bridge._OP_CONT, i == 4, chunk) for i in range(5)]
+        conn = ac_bridge.WSConnection(FakeSock(frames))
+        with self.assertRaises(ac_bridge.BridgeError):
+            conn.recv(timeout=5)
+        # 4 fragments (exactly 4 MiB) are fine
+        frames4 = [frame(ac_bridge._OP_TEXT if i == 0 else ac_bridge._OP_CONT, i == 3, chunk) for i in range(4)]
+        kind, payload = ac_bridge.WSConnection(FakeSock(frames4)).recv(timeout=5)
+        self.assertEqual((kind, len(payload)), ('text', 4 * 1024 * 1024))
+
+    def test_http_json_never_follows_redirects(self):
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith('/hop'):
+                    self.send_response(302)
+                    self.send_header('Location', '/landing')
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"leaked":true}')
+
+            def log_message(self, *_a):
+                pass
+
+        httpd = http.server.HTTPServer(('127.0.0.1', 0), _Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            base = f'http://127.0.0.1:{httpd.server_port}'
+            status, _, data = ac_bridge.http_json(base, 'GET', '/hop')
+            self.assertEqual(status, 302, 'redirect is surfaced, never followed')
+            self.assertNotEqual(data, {'leaked': True})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_load_config_refuses_symlinked_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            real = os.path.join(td, 'real.json')
+            ac_bridge.atomic_write_json(real, {'server': 'http://127.0.0.1:9', 'token': 'acb_' + 'c' * 24 + '_' + 'd' * 64}, mode=0o600)
+            link = os.path.join(td, 'config.json')
+            os.symlink(real, link)
+            with self.assertRaises(ac_bridge.BridgeError):
+                ac_bridge.load_config(link)
+            # The regular file itself still loads
+            self.assertEqual(ac_bridge.load_config(real)['server'], 'http://127.0.0.1:9')
+
+    def test_e2e_v2_aad_binding(self):
+        self.assertEqual(
+            ac_bridge.e2e_aad('ws1', 'a/b', 'c/d', 'm_1'),
+            b'ws1|a/b|c/d|m_1',
+        )
+        # A v2 ciphertext without the optional library fails closed (never delivers ciphertext)
+        msg = {'msg_id': 'm_1', 'cipher': 'aes-256-gcm', 'nonce': 'AAAAAAAAAAAAAAAA', 'body': 'AAAA', 'meta': {'e2e_v': 2},
+               'from_box': 'a', 'from_session': 'b', 'to_box': 'c', 'to_session': 'd'}
+        with self.assertRaises(ac_bridge.BridgeError):
+            ac_bridge.maybe_decrypt_e2e(msg, None)
+        try:
+            import cryptography  # noqa: F401
+        except ImportError:
+            self.skipTest('optional cryptography package not installed')
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        key = os.urandom(32)
+        nonce = os.urandom(12)
+        aad = ac_bridge.e2e_aad('ws1', 'a/b', 'c/d', 'm_1')
+        ct = AESGCM(key).encrypt(nonce, 'secret'.encode('utf-8'), aad)
+
+        def b64u(b):
+            return base64.urlsafe_b64encode(b).decode('ascii').rstrip('=')
+
+        msg2 = dict(msg, nonce=b64u(nonce), body=b64u(ct))
+        self.assertEqual(ac_bridge.maybe_decrypt_e2e(msg2, b64u(key), workspace_id='ws1'), 'secret')
+        # Replayed onto another route / msg_id -> AAD mismatch -> fail closed
+        with self.assertRaises(ac_bridge.BridgeError):
+            ac_bridge.maybe_decrypt_e2e(dict(msg2, to_session='e'), b64u(key), workspace_id='ws1')
+        # v1 (no e2e_v) ciphertexts still decrypt without AAD
+        ct_v1 = AESGCM(key).encrypt(nonce, 'legacy'.encode('utf-8'), None)
+        self.assertEqual(ac_bridge.maybe_decrypt_e2e(dict(msg2, body=b64u(ct_v1), meta={}), b64u(key)), 'legacy')
 
 
 if __name__ == '__main__':

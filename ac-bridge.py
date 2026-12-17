@@ -45,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -80,9 +81,19 @@ INBOX_MAX_BYTES = 10 * 1024 * 1024
 _ACTIVE_SESSION_STATUSES = frozenset({'busy', 'running', 'working', 'waiting'})
 
 _ANSI_RE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])')
-_SAFE_ID_RE = re.compile(r'^[A-Za-z0-9._:/-]{1,120}$')
-_BOX_TOKEN_RE = re.compile(r'^acb_([0-9a-f]{24})_([0-9a-f]{64})$')
-_ENVELOPE_SENTINEL_RE = re.compile(r'^(\\*)(--- (?:BEGIN NEXUS MESSAGE|BODY|END NEXUS MESSAGE) ---)$')
+# Wave 12 P2: every id regex is anchored with \Z and used via re.fullmatch, so a trailing "\n" can
+# never slip past a "^...$" match ($ matches BEFORE a trailing newline; \Z / fullmatch do not).
+_SAFE_ID_RE = re.compile(r'[A-Za-z0-9._:/-]{1,120}\Z')
+_BOX_TOKEN_RE = re.compile(r'acb_([0-9a-f]{24})_([0-9a-f]{64})\Z')
+_ENVELOPE_SENTINEL_RE = re.compile(r'(\\*)(--- (?:BEGIN NEXUS MESSAGE|BODY|END NEXUS MESSAGE) ---)\Z')
+_TMUX_TARGET_RE = re.compile(r'[A-Za-z0-9._:-]{1,80}\Z')
+
+# Display names (Wave 12 §2): strip controls / format / bidi characters, cap 40 code points + 160 bytes.
+DISPLAY_NAME_MAX_CP = 40
+DISPLAY_NAME_MAX_BYTES = 160
+
+# WebSocket fragmented-message safety cap (Wave 12 P2): a reassembled payload never exceeds 4 MiB.
+WS_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
 # CONNECT target validation: NO CR/LF, NO whitespace, NO control characters (header-injection guard).
 _SAFE_HOST_RE = re.compile(r'^[A-Za-z0-9._:\[\]-]{1,255}\Z')
@@ -461,6 +472,22 @@ def _resolve_prefer_ipv4(args=None, cfg=None):
     return str(os.environ.get('AC_BRIDGE_IPV4', '')).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _resolve_box_display_name(args=None, cfg=None, environ=None):
+    """Box display name (Wave 12 §2.5): --box-display-name > NEXUS_BOX_DISPLAY_NAME > config
+    "box_display_name". Empty when unset (then it is OMITTED from sync payloads so the server keeps
+    any console-set name)."""
+    explicit = getattr(args, 'box_display_name', None) if args is not None else None
+    if isinstance(explicit, str) and explicit.strip():
+        return sanitize_display_name(explicit)
+    env = environ if environ is not None else os.environ
+    env_val = env.get('NEXUS_BOX_DISPLAY_NAME')
+    if isinstance(env_val, str) and env_val.strip():
+        return sanitize_display_name(env_val)
+    if isinstance(cfg, dict) and isinstance(cfg.get('box_display_name'), str) and cfg['box_display_name'].strip():
+        return sanitize_display_name(cfg['box_display_name'])
+    return ''
+
+
 def _resolve_proxy(args=None, cfg=None):
     explicit = getattr(args, 'proxy', None)
     if isinstance(explicit, str) and explicit.strip():
@@ -538,55 +565,115 @@ def default_config_path():
 def load_config(path):
     if not os.path.exists(path):
         raise BridgeError(f'Config not found: {path}. Run `ac-bridge.py init` first.')
-    st = os.stat(path)
-    if not _is_windows():
-        # POSIX: fail closed on any group/other permission bit, exactly as before.
-        if (st.st_mode & 0o077) != 0:
-            raise BridgeError(
-                f'Refusing to load config with unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {path}. '
-                f'Run: chmod 600 {path}'
-            )
-    else:
-        # Windows: the C runtime synthesizes st_mode 0o666 (0o444 when read-only) for EVERY regular
-        # file regardless of the real NTFS ACL, so the POSIX bit test can only produce false
-        # refusals. Keep the structural checks instead: no symlinks / junctions / reparse points,
-        # regular files only.
-        isjunction = getattr(os.path, 'isjunction', None)  # Python >= 3.12 (Windows junctions)
-        if os.path.islink(path) or (isjunction is not None and isjunction(path)):
-            raise BridgeError(f'Refusing to load config through a symlink or junction: {path}')
+    # Wave 12 P2: open with O_NOFOLLOW (POSIX) and re-check the OPENED descriptor via fstat, so a
+    # symlink swap between the permission check and the read can never redirect the credential read.
+    open_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        if isinstance(exc, OSError) and exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise BridgeError(f'Refusing to load config through a symbolic link: {path}') from exc
+        raise BridgeError(f'Cannot read config {path}: {exc}') from exc
+    try:
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise BridgeError(f'Refusing to load a non-regular config file: {path}')
-    with open(path, 'r', encoding='utf-8') as f:
-        cfg = json.load(f)
+        if not _is_windows():
+            # POSIX: fail closed on any group/other permission bit, exactly as before.
+            if (st.st_mode & 0o077) != 0:
+                raise BridgeError(
+                    f'Refusing to load config with unsafe permissions ({oct(stat.S_IMODE(st.st_mode))}): {path}. '
+                    f'Run: chmod 600 {path}'
+                )
+        else:
+            # Windows: the C runtime synthesizes st_mode 0o666 (0o444 when read-only) for EVERY regular
+            # file regardless of the real NTFS ACL, so the POSIX bit test can only produce false
+            # refusals. Keep the structural checks instead: no symlinks / junctions / reparse points,
+            # regular files only.
+            # (Wave 12 merge note: O_NOFOLLOW does not exist on Windows, so there the link check
+            # below is the path-based guard that Wave 12's descriptor-level O_NOFOLLOW provides on POSIX.)
+            isjunction = getattr(os.path, 'isjunction', None)  # Python >= 3.12 (Windows junctions)
+            if os.path.islink(path) or (isjunction is not None and isjunction(path)):
+                raise BridgeError(f'Refusing to load config through a symlink or junction: {path}')
+        with os.fdopen(fd, 'r', encoding='utf-8') as f:
+            fd = -1  # ownership transferred to the file object
+            cfg = json.load(f)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if not isinstance(cfg, dict) or not cfg.get('token') or not cfg.get('server'):
         raise BridgeError(f'Invalid config structure in {path}')
     return cfg
 
 
 def sanitize_untrusted_text(text):
+    """Strip ANSI escapes + every Cc/Cf/Zl/Zp character (Wave 12 P2).
+
+    Line separators (CRLF, CR, LS, PS, NEL) are first folded to "\n" so the AC-NEXUS/1 sentinel
+    escaping keeps treating them as line boundaries; afterwards every remaining control (Cc, incl.
+    0x7F DEL and the C1 8-bit CSI \u009B / \u009D), format (Cf: ZWSP, BiDi RLO/LRO, BOM) and separator
+    character is removed, preserving only "\n" and "\t".
+    """
     if not isinstance(text, str):
         text = str(text)
     cleaned = _ANSI_RE.sub('', text)
     cleaned = (
         cleaned.replace('\r\n', '\n')
         .replace('\r', '\n')
-        .replace(' ', '\n')
-        .replace(' ', '\n')
+        .replace('\u2028', '\n')
+        .replace('\u2029', '\n')
         .replace('\u0085', '\n')
     )
-    return ''.join(ch for ch in cleaned if ch in '\n\t' or ord(ch) >= 32)
+    return ''.join(
+        ch for ch in cleaned
+        if ch in '\n\t' or (ord(ch) >= 32 and unicodedata.category(ch) not in ('Cc', 'Cf', 'Zl', 'Zp'))
+    )
+
+
+def _log_safe(value, limit=200):
+    """Render UNTRUSTED (remote) text for ONE stderr log line (Wave 12 P1-1, Red-Team P2-3).
+
+    Remote msg_id / tmux target / server error strings and the exceptions that embed them are written to
+    the operator's terminal, so they go through `sanitize_untrusted_text` (no ANSI / C0 / C1 / C1-CSI /
+    BiDi / zero-width escapes) and every surviving line break or tab is folded to a space — a remote
+    sender can neither re-program the terminal nor forge extra "[ac-bridge] ..." log lines. The result
+    is capped at `limit` characters so a server error body can never flood the terminal.
+    """
+    text = sanitize_untrusted_text(value if isinstance(value, str) else ('' if value is None else str(value)))
+    return text.replace('\n', ' ').replace('\t', ' ').strip()[:limit]
+
+
+def sanitize_display_name(value):
+    """Sanitize a display name exactly like the server (Wave 12 §2.2): strip controls / format / bidi
+    characters, collapse whitespace, cap 40 code points AND 160 UTF-8 bytes without splitting a pair.
+    Returns '' when nothing readable remains."""
+    if not isinstance(value, str):
+        return ''
+    cleaned = ''.join(
+        ch for ch in value
+        if ch not in '\n\r\t' and unicodedata.category(ch) not in ('Cc', 'Cf', 'Zl', 'Zp')
+    )
+    cleaned = ' '.join(cleaned.split()).strip()
+    if not cleaned:
+        return ''
+    out = ''
+    for cp in list(cleaned)[:DISPLAY_NAME_MAX_CP]:
+        if len((out + cp).encode('utf-8')) > DISPLAY_NAME_MAX_BYTES:
+            break
+        out += cp
+    return out.strip()
 
 
 def _safe_header_id(val, fallback='invalid'):
     s = str(val or '').strip()
-    return s if _SAFE_ID_RE.match(s) else fallback
+    return s if _SAFE_ID_RE.fullmatch(s) else fallback
 
 
 def _escape_envelope_body(text):
     """Backslash-escape lines matching AC-NEXUS/1 delimiters so untrusted bodies cannot spoof boundaries."""
     out = []
     for line in text.split('\n'):
-        if _ENVELOPE_SENTINEL_RE.match(line):
+        if _ENVELOPE_SENTINEL_RE.fullmatch(line):
             out.append('\\' + line)
         else:
             out.append(line)
@@ -596,7 +683,7 @@ def _escape_envelope_body(text):
 def _unescape_envelope_body(text):
     out = []
     for line in text.split('\n'):
-        m = _ENVELOPE_SENTINEL_RE.match(line)
+        m = _ENVELOPE_SENTINEL_RE.fullmatch(line)
         if m and len(m.group(1)) >= 1:
             out.append(line[1:])
         else:
@@ -861,6 +948,11 @@ class WSConnection:
                 if opcode != _OP_CONT:
                     self._frag_opcode = opcode
                     self._frag_parts = []
+                # Wave 12 P2: a fragmented message is bounded as a whole (4 MiB), not just per frame.
+                if sum(len(part) for part in self._frag_parts) + len(payload) > WS_MAX_MESSAGE_BYTES:
+                    self._frag_parts = []
+                    self._frag_opcode = None
+                    raise BridgeError('WebSocket fragmented message exceeds 4 MiB safety cap')
                 self._frag_parts.append(payload)
                 if fin:
                     joined = b''.join(self._frag_parts)
@@ -972,7 +1064,7 @@ def http_json(server_url, method, path, token=None, body=None, etag=None, timeou
         data = json.dumps(body, ensure_ascii=False).encode('utf-8')
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
-    handlers = []
+    handlers = [_NoRedirectHandler()]  # Wave 12 P2: never follow a 3xx (SSRF / https -> http downgrade)
     if url.startswith('https://'):
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     # Explicit ProxyHandler keeps proxy selection deterministic (loopback / NO_PROXY are never
@@ -984,7 +1076,9 @@ def http_json(server_url, method, path, token=None, body=None, etag=None, timeou
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode('utf-8')
+            raw = resp.read(MAX_DELIVER_RESPONSE_BYTES + 1).decode('utf-8')
+            if len(raw) > MAX_DELIVER_RESPONSE_BYTES:
+                raise BridgeError(f'{method} {path} response exceeds {MAX_DELIVER_RESPONSE_BYTES} bytes')
             parsed = json.loads(raw) if raw.strip() else {}
             return resp.status, dict(resp.headers.items()), parsed
     except urllib.error.HTTPError as e:
@@ -1020,7 +1114,15 @@ def _b64u_encode(b):
     return base64.urlsafe_b64encode(b).decode('ascii').rstrip('=')
 
 
-def maybe_decrypt_e2e(msg, e2e_key_b64):
+E2E_V2 = 2
+
+
+def e2e_aad(workspace_id, from_addr, to_addr, msg_id):
+    """AAD bound into every E2E v2 ciphertext: "<workspace_id>|<from>|<to>|<msg_id>" (Wave 12 §1.2)."""
+    return f'{workspace_id}|{from_addr}|{to_addr}|{msg_id}'.encode('utf-8')
+
+
+def maybe_decrypt_e2e(msg, e2e_key_b64, workspace_id=''):
     if msg.get('cipher') != 'aes-256-gcm':
         return msg.get('body', '')
     if not e2e_key_b64:
@@ -1034,7 +1136,19 @@ def maybe_decrypt_e2e(msg, e2e_key_b64):
     key = _b64u_decode(e2e_key_b64)
     nonce = _b64u_decode(msg.get('nonce') or '')
     ct = _b64u_decode(msg.get('body') or '')
-    return AESGCM(key).decrypt(nonce, ct, None).decode('utf-8')
+    meta = msg.get('meta') if isinstance(msg.get('meta'), dict) else {}
+    aad = None
+    if meta.get('e2e_v') == E2E_V2:
+        # v2: the ciphertext is bound to its route — a replay onto another box/session/msg_id fails auth.
+        from_addr = f"{msg.get('from_box', '')}/{msg.get('from_session', '')}"
+        to_addr = f"{msg.get('to_box', '')}/{msg.get('to_session', '')}"
+        aad = e2e_aad(workspace_id or '', from_addr, to_addr, str(msg.get('msg_id') or ''))
+    try:
+        return AESGCM(key).decrypt(nonce, ct, aad).decode('utf-8')
+    except BridgeError:
+        raise
+    except Exception as exc:  # InvalidTag / malformed input -> fail closed, never deliver ciphertext
+        raise BridgeError('E2E decryption failed (tampered, replayed, or wrong e2e key)') from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1157,6 +1271,10 @@ def _normalize_session_item(item, now_ms, default_tool='custom'):
     }
     if item.get('hidden') is True:
         entry['hidden'] = True
+    # Wave 12 §2.5: optional per-session display name (whitelisted + sanitized; unknown keys stay ignored).
+    display_name = sanitize_display_name(item.get('display_name'))
+    if display_name:
+        entry['display_name'] = display_name
     meta = item.get('meta')
     if isinstance(meta, dict):
         entry['meta'] = meta
@@ -1301,27 +1419,34 @@ def build_acp_studio_state(workspace_id, self_box, local_sessions, roster_boxes,
         meta = dict(s.get('meta') or {})
         if s.get('cwd') and 'cwd' not in meta:
             meta['cwd'] = s['cwd']
-        return {
+        out = {
             'session_name': s.get('name', 'main'),
             'agent_type': s.get('tool') or 'custom',
             'state': s.get('status') or 'idle',
             'description': s.get('summary') or '',
             'meta': meta,
         }
+        if isinstance(s.get('display_name'), str) and s.get('display_name'):
+            out['display_name'] = sanitize_display_name(s.get('display_name'))
+        return out
 
     boxes_out = []
     agents_out = []
     for b in roster_boxes or []:
         b_alias = b.get('box') or b.get('box_alias') or ''
         b_online = bool(b.get('online', b.get('box_online', False)))
+        b_display = b.get('display_name') if isinstance(b.get('display_name'), str) else ''
         if b_alias:
-            boxes_out.append({'box_alias': b_alias, 'box_online': b_online})
+            box_rec = {'box_alias': b_alias, 'box_online': b_online}
+            if b_display:
+                box_rec['display_name'] = sanitize_display_name(b_display)
+            boxes_out.append(box_rec)
         for s in b.get('sessions') or []:
             sname = s.get('name') or s.get('session_name') or 'main'
             meta = dict(s.get('meta') or {})
             if s.get('cwd') and 'cwd' not in meta:
                 meta['cwd'] = s['cwd']
-            agents_out.append({
+            agent_rec = {
                 'session_name': sname,
                 'agent_type': s.get('tool') or s.get('agent_type') or 'custom',
                 'state': s.get('status') or s.get('state') or 'idle',
@@ -1329,7 +1454,10 @@ def build_acp_studio_state(workspace_id, self_box, local_sessions, roster_boxes,
                 'address': f'{b_alias}/{sname}',
                 'description': s.get('summary') or s.get('description') or '',
                 'meta': meta,
-            })
+            }
+            if isinstance(s.get('display_name'), str) and s.get('display_name'):
+                agent_rec['display_name'] = sanitize_display_name(s.get('display_name'))
+            agents_out.append(agent_rec)
 
     return {
         'workspace_id': workspace_id,
@@ -1400,27 +1528,70 @@ def append_inbox_jsonl(inbox_path, record, max_bytes=INBOX_MAX_BYTES):
 
 def deliver_to_tmux(target_session, wrapped_text):
     """Safe shell=False tmux bracketed paste."""
-    if not target_session or not re.match(r'^[A-Za-z0-9._:-]{1,80}$', target_session):
+    if not target_session or not _TMUX_TARGET_RE.fullmatch(target_session):
         raise BridgeError('Invalid tmux target session name')
-    subprocess.run(
-        ['tmux', 'load-buffer', '-'],
-        input=wrapped_text.encode('utf-8'),
-        check=True,
-        timeout=5,
-        shell=False,
-    )
-    subprocess.run(
-        ['tmux', 'paste-buffer', '-p', '-t', target_session],
-        check=True,
-        timeout=5,
-        shell=False,
-    )
+    # Wave 12 P2: an isolated ephemeral paste buffer (never the user's shared default buffer) that is
+    # deleted right after the paste, so untrusted text never lingers in a named tmux buffer.
+    ephem = 'ac-bridge-' + secrets.token_hex(6)
+    try:
+        subprocess.run(
+            ['tmux', 'load-buffer', '-b', ephem, '-'],
+            input=wrapped_text.encode('utf-8'),
+            check=True,
+            timeout=5,
+            shell=False,
+        )
+        subprocess.run(
+            ['tmux', 'paste-buffer', '-p', '-d', '-b', ephem, '-t', target_session],
+            check=True,
+            timeout=5,
+            shell=False,
+        )
+    finally:
+        subprocess.run(
+            ['tmux', 'delete-buffer', '-b', ephem],
+            check=False,
+            timeout=5,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     subprocess.run(
         ['tmux', 'send-keys', '-t', target_session, 'Enter'],
         check=True,
         timeout=5,
         shell=False,
     )
+
+
+def _tmux_delivery_allowed(tmux_target, config_dir, sessions_cmd=None, hide_patterns=None):
+    """tmux delivery allow-list (Wave 12 P1-1, Red-Team P2-3).
+
+    `to_session` is REMOTE input: before this gate any authorised sender could paste text + Enter into
+    an arbitrary local tmux pane (another project's session, a root shell) just by naming it. A live
+    paste is therefore allowed ONLY when the target is a session this operator registered locally —
+    the exact roster `collect_local_sessions` builds for the daemon (sessions.json + sessions_cmd +
+    tmux panes, honouring the operator's hide patterns). Anything else raises BridgeError so the
+    caller falls back to the durable inbox: the message is never lost, it is simply not injected.
+
+    Wave 12 v2 (P3): a session the operator hid (sessions.json `hidden: true` or matched by a
+    hide pattern) is NOT part of the allow-list — the roster keeps it only to flag it as hidden, so a
+    remote sender naming it must never get a live paste into a pane the operator chose to hide.
+    """
+    known = {
+        s.get('name')
+        for s in collect_local_sessions(
+            config_dir,
+            include_tmux=True,
+            sessions_cmd=sessions_cmd,
+            hide_patterns=hide_patterns,
+        )
+        if not s.get('hidden')
+    }
+    if tmux_target not in known:
+        raise BridgeError(f'Refusing tmux delivery to unregistered session {_log_safe(tmux_target, 80)!r}')
+    return True
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1457,6 +1628,9 @@ def deliver_to_url(url, payload, allow_insecure=False, timeout=10):
     handlers = [_NoRedirectHandler()]
     if clean.startswith('https://'):
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    else:
+        # Wave 12 P2: a loopback http:// listener must never be routed through an ambient proxy.
+        handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -1504,11 +1678,15 @@ def deliver_to_cmd(cmd, payload, timeout=15):
 
 
 def handle_incoming_message(msg, config_dir, seen_store, deliver_mode='inbox', e2e_key_b64=None,
-                            deliver_url=None, deliver_cmd=None, envelope_mode='standard', allow_insecure=False):
+                            deliver_url=None, deliver_cmd=None, envelope_mode='standard', allow_insecure=False,
+                            workspace_id='', sessions_cmd=None, hide_patterns=None):
     """Decrypt (if E2E), deduplicate, sanitize/wrap, attempt live delivery, then persist durably.
 
     Returns 'session' when a live delivery hook succeeded, 'inbox' when only the durable
     inbox.jsonl fallback was written (both truthy => safe to ACK), or None when msg_id is empty.
+
+    `sessions_cmd` / `hide_patterns` MUST be the daemon's own roster settings: they rebuild the tmux
+    allow-list exactly like the roster the daemon syncs (see `_tmux_delivery_allowed`).
     """
     msg_id = str(msg.get('msg_id') or '')
     if not msg_id:
@@ -1516,7 +1694,7 @@ def handle_incoming_message(msg, config_dir, seen_store, deliver_mode='inbox', e
     if seen_store.has(msg_id):
         return 'inbox'  # Already persisted previously — safe to re-ACK idempotently (no duplicate write)
 
-    plaintext = maybe_decrypt_e2e(msg, e2e_key_b64)
+    plaintext = maybe_decrypt_e2e(msg, e2e_key_b64, workspace_id=workspace_id)
     from_box = msg.get('from_box', 'unknown')
     from_session = msg.get('from_session', 'main')
     to_box = msg.get('to_box') or 'local'
@@ -1561,30 +1739,45 @@ def handle_incoming_message(msg, config_dir, seen_store, deliver_mode='inbox', e
     if live_hooks_configured:
         seen_store.add(msg_id)
 
+    # Wave 12 P1-1 (Red-Team P2-3): msg_id and every exception string below embed REMOTE data and end up on
+    # the operator's terminal, so each one is rendered through `_log_safe` (no ANSI / control / BiDi
+    # escapes, no forged extra log lines, length-capped).
     if deliver_url:
         try:
             if deliver_to_url(deliver_url, record, allow_insecure=allow_insecure):
                 delivered_via.append('url')
             else:
-                sys.stderr.write(f'[ac-bridge] deliver-url returned non-2xx for {msg_id}; falling back to inbox\n')
+                sys.stderr.write(f'[ac-bridge] deliver-url returned non-2xx for {_log_safe(msg_id, 120)}; falling back to inbox\n')
         except Exception as exc:
-            sys.stderr.write(f'[ac-bridge] deliver-url failed for {msg_id} ({exc}); falling back to inbox\n')
+            sys.stderr.write(f'[ac-bridge] deliver-url failed for {_log_safe(msg_id, 120)} ({_log_safe(exc)}); falling back to inbox\n')
 
     if deliver_cmd:
         try:
             if deliver_to_cmd(deliver_cmd, record):
                 delivered_via.append('cmd')
             else:
-                sys.stderr.write(f'[ac-bridge] deliver-cmd exited non-zero for {msg_id}; falling back to inbox\n')
+                sys.stderr.write(f'[ac-bridge] deliver-cmd exited non-zero for {_log_safe(msg_id, 120)}; falling back to inbox\n')
         except Exception as exc:
-            sys.stderr.write(f'[ac-bridge] deliver-cmd failed for {msg_id} ({exc}); falling back to inbox\n')
+            sys.stderr.write(f'[ac-bridge] deliver-cmd failed for {_log_safe(msg_id, 120)} ({_log_safe(exc)}); falling back to inbox\n')
 
     if deliver_mode == 'tmux' and tmux_target and tmux_target != 'main':
+        # Allow-list FIRST: an unregistered target (or ANY failure while building the allow-list) is
+        # refused and the message falls back to the durable inbox below — it is never injected.
         try:
-            deliver_to_tmux(tmux_target, live_text)
-            delivered_via.append('tmux')
+            _tmux_delivery_allowed(tmux_target, config_dir, sessions_cmd=sessions_cmd, hide_patterns=hide_patterns)
         except Exception as exc:
-            sys.stderr.write(f'[ac-bridge] tmux delivery failed for {msg_id} ({tmux_target}): {exc}\n')
+            sys.stderr.write(
+                f'[ac-bridge] Refused tmux delivery for {_log_safe(msg_id, 120)} ({_log_safe(exc)}); falling back to inbox\n'
+            )
+        else:
+            try:
+                deliver_to_tmux(tmux_target, live_text)
+                delivered_via.append('tmux')
+            except Exception as exc:
+                sys.stderr.write(
+                    f'[ac-bridge] tmux delivery failed for {_log_safe(msg_id, 120)} '
+                    f'({_log_safe(tmux_target, 80)}): {_log_safe(exc)}\n'
+                )
 
     ack_stage = 'session' if delivered_via else 'inbox'
     record['ack_stage'] = ack_stage
@@ -1618,7 +1811,8 @@ class BridgeDaemon:
     def __init__(self, cfg, config_dir, nexus_compat=False, nexus_dir=None,
                  transport='auto', deliver_mode='inbox', allow_insecure=False, include_tmux=True,
                  sessions_cmd=None, sessions_interval=15.0, deliver_url=None, deliver_cmd=None,
-                 envelope_mode='standard', hide_patterns=None, proxy=None, prefer_ipv4=False):
+                 envelope_mode='standard', hide_patterns=None, proxy=None, prefer_ipv4=False,
+                 box_display_name_args=None):
         self.cfg = cfg
         self.config_dir = config_dir
         self.server = cfg['server']
@@ -1626,10 +1820,13 @@ class BridgeDaemon:
         self.box_alias = cfg.get('box_alias') or 'box'
         self.workspace_id = cfg.get('workspace_id') or ''
         if not self.workspace_id:
-            m = _BOX_TOKEN_RE.match(self.token)
+            m = _BOX_TOKEN_RE.fullmatch(self.token)
             if m:
                 self.workspace_id = m.group(1)
         self.e2e_key_b64 = cfg.get('e2e_key_b64')
+        # Wave 12 §2.5: box-level display name; only sent to the server when explicitly configured.
+        self.box_display_name = _resolve_box_display_name(box_display_name_args, cfg)
+        self.last_box_name_synced = None
         self.nexus_compat = nexus_compat or bool(cfg.get('nexus_compat'))
         self.nexus_dir = os.path.expanduser(
             nexus_dir or cfg.get('nexus_dir') or '~/.openclaw/nexus'
@@ -1672,6 +1869,15 @@ class BridgeDaemon:
             hide_patterns=self.hide_patterns,
         )
 
+    def _sync_body(self, sessions, ws=False):
+        """Sync payload (Wave 12 §2.5): box_display_name is included ONLY when explicitly configured."""
+        body = {'sessions': sessions}
+        if self.box_display_name:
+            body['box_display_name'] = self.box_display_name
+        if ws:
+            body = {'type': 'sync', **body}
+        return body
+
     def _write_state(self):
         state = build_acp_studio_state(
             self.workspace_id,
@@ -1681,7 +1887,8 @@ class BridgeDaemon:
         )
         atomic_write_json(os.path.join(self.config_dir, 'state.json'), state, mode=0o600)
         if self.nexus_compat:
-            atomic_write_json(os.path.join(self.nexus_dir, 'state.json'), state, mode=0o644)
+            # Wave 12 P2: the ACP Studio state file carries roster metadata only, but is still 0600.
+            atomic_write_json(os.path.join(self.nexus_dir, 'state.json'), state, mode=0o600)
 
     def _write_pid(self):
         if not self.nexus_compat:
@@ -1718,11 +1925,13 @@ class BridgeDaemon:
                     m, self.config_dir, self.seen, self.deliver_mode, self.e2e_key_b64,
                     deliver_url=self.deliver_url, deliver_cmd=self.deliver_cmd,
                     envelope_mode=self.envelope_mode, allow_insecure=self.allow_insecure,
+                    workspace_id=self.workspace_id,
+                    sessions_cmd=self.sessions_cmd, hide_patterns=self.hide_patterns,
                 )
                 if stage:
                     acked_by_stage.setdefault(stage, []).append(m['msg_id'])
             except Exception as exc:
-                sys.stderr.write(f'[ac-bridge] Refused/failed message {m.get("msg_id")}: {exc}\n')
+                sys.stderr.write(f'[ac-bridge] Refused/failed message {_log_safe(m.get("msg_id"), 120)}: {_log_safe(exc)}\n')
         for stage, msg_ids in acked_by_stage.items():
             if not msg_ids:
                 continue
@@ -1760,7 +1969,7 @@ class BridgeDaemon:
         if new_hash != self.last_sync_hash:
             status, s_headers, s_data = http_json(
                 self.server, 'POST', '/api/v1/sync',
-                token=self.token, body={'sessions': sessions}, allow_insecure=self.allow_insecure,
+                token=self.token, body=self._sync_body(sessions), allow_insecure=self.allow_insecure,
                 proxy=self.proxy,
             )
             if status == 429:
@@ -1806,8 +2015,12 @@ class BridgeDaemon:
         new_hash = compute_sessions_hash(sessions)
 
         body = {}
-        if new_hash != self.last_sync_hash or not self.last_server_hash:
+        name_changed = self.box_display_name != (self.last_box_name_synced or '')
+        if new_hash != self.last_sync_hash or not self.last_server_hash or name_changed:
             body['sessions'] = sessions
+            if self.box_display_name:
+                body['box_display_name'] = self.box_display_name
+                self.last_box_name_synced = self.box_display_name
         else:
             body['sessions_hash'] = self.last_server_hash
         if self.last_agents_etag:
@@ -1886,9 +2099,11 @@ class BridgeDaemon:
                     sessions = self._collect_sessions()
                     self.last_sessions = sessions
                     new_hash = compute_sessions_hash(sessions)
-                    if new_hash != self.last_sync_hash:
-                        conn.send_json({'type': 'sync', 'sessions': sessions})
+                    if new_hash != self.last_sync_hash or self.box_display_name != (self.last_box_name_synced or ''):
+                        conn.send_json(self._sync_body(sessions, ws=True))
                         self.last_sync_hash = new_hash
+                        if self.box_display_name:
+                            self.last_box_name_synced = self.box_display_name
 
                 # Touch state.json every 30s to satisfy ACP Studio STALE_SEC=120 without extra WS traffic
                 if now - last_state_touch >= 30.0:
@@ -1960,11 +2175,13 @@ class BridgeDaemon:
                             msg, self.config_dir, self.seen, self.deliver_mode, self.e2e_key_b64,
                             deliver_url=self.deliver_url, deliver_cmd=self.deliver_cmd,
                             envelope_mode=self.envelope_mode, allow_insecure=self.allow_insecure,
+                            workspace_id=self.workspace_id,
+                            sessions_cmd=self.sessions_cmd, hide_patterns=self.hide_patterns,
                         )
                         if stage:
                             conn.send_json({'type': 'ack', 'msg_id': msg['msg_id'], 'stage': stage})
                     except Exception as exc:
-                        sys.stderr.write(f'[ac-bridge] Refused/failed message {msg.get("msg_id")}: {exc}\n')
+                        sys.stderr.write(f'[ac-bridge] Refused/failed message {_log_safe(msg.get("msg_id"), 120)}: {_log_safe(exc)}\n')
 
                 if once and ftype in ('agents', 'synced') and (time.monotonic() - connected_at) >= 0.3:
                     return
@@ -2047,11 +2264,11 @@ class BridgeDaemon:
                         consecutive_ws_failures = 0
                         attempt = 0
                 except WsAuthRefused as exc:
-                    sys.stderr.write(f'[ac-bridge] FATAL auth error (token={token_tag(self.token)}): {exc}\n')
+                    sys.stderr.write(f'[ac-bridge] FATAL auth error (token={token_tag(self.token)}): {_log_safe(exc)}\n')
                     return EX_NOPERM
                 except WsReplaced as exc:
                     delay = random.uniform(20.0, 30.0)
-                    sys.stderr.write(f'[ac-bridge] WARNING {exc}; backing off {delay:.1f}s\n')
+                    sys.stderr.write(f'[ac-bridge] WARNING {_log_safe(exc)}; backing off {delay:.1f}s\n')
                     self.stop_event.wait(delay)
                 except Exception as exc:
                     if time.monotonic() - started >= 30.0:
@@ -2061,7 +2278,8 @@ class BridgeDaemon:
                         min(WS_RECONNECT_MAX_BACKOFF_SEC, 1.0 * (2 ** min(attempt, 4))),
                     )
                     attempt += 1
-                    sys.stderr.write(f'[ac-bridge] Disconnected ({exc}); reconnecting in {delay:.1f}s...\n')
+                    # Wave 12 P1-1: `exc` may embed server-sent close reasons / HTTP status lines -> sanitize.
+                    sys.stderr.write(f'[ac-bridge] Disconnected ({_log_safe(exc)}); reconnecting in {delay:.1f}s...\n')
                     if self.transport == 'auto' and not http_fallback:
                         consecutive_ws_failures += 1
                         if consecutive_ws_failures >= WS_AUTO_FALLBACK_FAILURES:
@@ -2121,7 +2339,7 @@ def cmd_init(args):
     else:
         if not box_token:
             raise BridgeError('Provide --token acb_... or --create-workspace')
-        m = _BOX_TOKEN_RE.match(box_token.strip())
+        m = _BOX_TOKEN_RE.fullmatch(box_token.strip())
         if not m:
             raise BridgeError('Invalid box token format (expected acb_<24hex>_<64hex>)')
         workspace_id = m.group(1)
@@ -2154,6 +2372,9 @@ def cmd_init(args):
         cfg['proxy'] = proxy
     if getattr(args, 'ipv4', False):
         cfg['ipv4'] = True
+    init_box_name = _resolve_box_display_name(args, None)
+    if init_box_name:
+        cfg['box_display_name'] = init_box_name
     init_hide = parse_hide_patterns(getattr(args, 'hide_pattern', None))
     if init_hide:
         cfg['hide_patterns'] = init_hide
@@ -2192,6 +2413,7 @@ def cmd_daemon(args):
         hide_patterns=args.hide_pattern,
         proxy=_resolve_proxy(args, cfg),
         prefer_ipv4=_resolve_prefer_ipv4(args, cfg),
+        box_display_name_args=args,
     )
 
     def _on_signal(_signum, _frame):
@@ -2200,6 +2422,13 @@ def cmd_daemon(args):
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
     return daemon.run(once=args.once)
+
+
+def peer_label(display_name, address):
+    """Render "小嘟 (dev-mac/coder)" for the peers listing; the exact ASCII address is what `send` uses."""
+    name = sanitize_display_name(display_name) if display_name else ''
+    addr = str(address or '')
+    return f'{name} ({addr})' if name and name != addr else (addr or name)
 
 
 def _print_live_roster(roster, online_only=False, show_all=False):
@@ -2214,12 +2443,15 @@ def _print_live_roster(roster, online_only=False, show_all=False):
         else:
             state_str = 'offline'
         stale = ' [sessions stale]' if b.get('sessions_stale') else ''
-        print(f"[{b.get('box')}] {state_str}{stale}")
+        box_label = peer_label(b.get('display_name'), b.get('box'))
+        print(f"[{box_label}] {state_str}{stale}")
         for s in b.get('sessions') or []:
             if s.get('hidden') and not show_all:
                 continue
             hidden_tag = ' [hidden]' if s.get('hidden') else ''
-            print(f"  - {b.get('box')}/{s.get('name')} ({s.get('status')}){hidden_tag} {s.get('summary') or ''}")
+            addr = f"{b.get('box')}/{s.get('name')}"
+            sess_label = peer_label(s.get('display_name'), addr)
+            print(f"  - {sess_label} ({s.get('status')}){hidden_tag} {s.get('summary') or ''}")
 
 
 def _filter_hidden_boxes(roster, show_all):
@@ -2274,11 +2506,11 @@ def cmd_peers(args):
         box_list = [b for b in box_list if b.get('box_online')]
     online_set = {b.get('box_alias') for b in box_list if b.get('box_online')}
     for b in box_list:
-        print(f"[{b.get('box_alias')}] {'ONLINE' if b.get('box_online') else 'offline'}")
+        print(f"[{peer_label(b.get('display_name'), b.get('box_alias'))}] {'ONLINE' if b.get('box_online') else 'offline'}")
     for a in boxes.get('agents') or []:
         if args.online_only and a.get('box_alias') not in online_set:
             continue
-        print(f"  - {a.get('address')} ({a.get('state')}) {a.get('description') or ''}")
+        print(f"  - {peer_label(a.get('display_name'), a.get('address'))} ({a.get('state')}) {a.get('description') or ''}")
     return 0
 
 
@@ -2359,9 +2591,13 @@ def cmd_sync(args):
         atomic_write_json(os.path.join(cfg_dir, 'sessions.json'), sessions, mode=0o600)
         saved = True
 
+    sync_body = {'sessions': sessions}
+    box_name = _resolve_box_display_name(args, cfg)
+    if box_name:
+        sync_body['box_display_name'] = box_name
     status, _, data = http_json(
         cfg['server'], 'POST', '/api/v1/sync',
-        token=cfg['token'], body={'sessions': sessions}, allow_insecure=args.allow_insecure,
+        token=cfg['token'], body=sync_body, allow_insecure=args.allow_insecure,
         proxy=_resolve_proxy(args, cfg),
     )
     if status != 200:
@@ -2497,6 +2733,10 @@ def build_parser():
                         help="AC-NEXUS/1 envelope mode persisted in config.json (default: standard)")
     p_init.add_argument('--hide-pattern', action='append', default=None,
                         help='Repeatable case-insensitive glob marking matching sessions hidden')
+    p_init.add_argument('--box-display-name', default=None,
+                        help='Human-readable display name for this machine, e.g. 小嘟 or MacBook Pro '
+                             '(also NEXUS_BOX_DISPLAY_NAME or "box_display_name" in config.json; '
+                             'max 40 characters; persisted in config.json)')
     _add_net_flags(p_init, persist=True)
     p_init.set_defaults(func=cmd_init)
 
@@ -2521,6 +2761,9 @@ def build_parser():
                      help="Live-delivery payload: 'standard' AC-NEXUS/1 envelope or 'raw' body (default: standard)")
     p_d.add_argument('--hide-pattern', action='append', default=None,
                      help='Repeatable case-insensitive glob marking matching sessions hidden')
+    p_d.add_argument('--box-display-name', default=None,
+                     help='Override the machine display name for this run (NEXUS_BOX_DISPLAY_NAME / '
+                          'config.json "box_display_name" are used when omitted)')
     _add_net_flags(p_d)
     p_d.set_defaults(func=cmd_daemon)
 
@@ -2556,6 +2799,9 @@ def build_parser():
     p_y.add_argument('--hide-pattern', action='append', default=None,
                      help='Repeatable case-insensitive glob marking matching sessions hidden')
     p_y.add_argument('--no-save', action='store_true', help='Do not persist sessions.json locally')
+    p_y.add_argument('--box-display-name', default=None,
+                     help='Box display name sent with this sync (per-session names: add "display_name" '
+                          'to each session object in --sessions-json / --sessions-cmd output)')
     _add_net_flags(p_y)
     p_y.set_defaults(func=cmd_sync)
 
@@ -2584,10 +2830,11 @@ def main(argv=None):
     try:
         return int(args.func(args) or 0)
     except WsAuthRefused as exc:
-        sys.stderr.write(f'AUTH ERROR: {exc}\n')
+        # Wave 12 P1-1: server error bodies / close reasons inside `exc` are remote -> sanitize for the terminal.
+        sys.stderr.write(f'AUTH ERROR: {_log_safe(exc, 400)}\n')
         return EX_NOPERM
     except BridgeError as exc:
-        sys.stderr.write(f'ERROR: {exc}\n')
+        sys.stderr.write(f'ERROR: {_log_safe(exc, 400)}\n')
         return 1
 
 
