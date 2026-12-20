@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Agent Bridge Nexus — Zero-Dependency Python 3 Client & WSS Daemon (ac-bridge.v1).
 
-Connects any Mac, Linux VPS, or container to https://nexus.agent-community.com
+Connects any Mac, Linux VPS, or container to https://nexus.harboric.com
 using ONLY Python 3 standard library modules (zero pip dependencies).
 
 Features:
@@ -50,7 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_SERVER = 'https://nexus.agent-community.com'
+DEFAULT_SERVER = 'https://nexus.harboric.com'
 CLIENT_VERSION = '1.4.0'
 WS_PROTOCOL = 'ac-bridge.v1'
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'

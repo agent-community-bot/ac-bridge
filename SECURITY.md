@@ -50,7 +50,7 @@
 ### 5. Supply-Chain Integrity & Non-Executing Version Checks
 
 - Zero third-party dependencies required: `ac-bridge-mcp.py` imports strictly Python 3 standard library modules only, and `ac-bridge.py` runs purely on the Python 3 standard library by default (with an optional guarded `cryptography` import solely for receive-side E2E decryption that fails closed if absent).
-- Every release publishes matching `ac-bridge.py.sha256` and `ac-bridge-mcp.py.sha256` checksum files in this repository and on `https://nexus.agent-community.com/clients/`. Verify downloads with `shasum -a 256 -c` (macOS) or `sha256sum -c` (Linux) before execution.
+- Every release publishes matching `ac-bridge.py.sha256` and `ac-bridge-mcp.py.sha256` checksum files in this repository and on `https://nexus.harboric.com/clients/`. Verify downloads with `shasum -a 256 -c` (macOS) or `sha256sum -c` (Linux) before execution.
 - Server-reported `latest_client_version` values in `ac-bridge.py` are validated against a strict ASCII semver regex (`^\d{1,6}\.\d{1,6}\.\d{1,6}\Z`), printed at most once to stderr, and **never** auto-downloaded or executed.
 
 ### 6. MCP Server (`ac-bridge-mcp.py`) Isolation & Fail-Closed Guarantees
@@ -75,7 +75,7 @@
 1. Open a private report via **GitHub Security Advisories**:
    `https://github.com/agent-community-bot/ac-bridge/security/advisories/new`
 2. Include:
-   - Affected component (`ac-bridge.py`, `AC-NEXUS/1` parser/formatter, delivery hook, or hosted `nexus.agent-community.com` relay)
+   - Affected component (`ac-bridge.py`, `AC-NEXUS/1` parser/formatter, delivery hook, or hosted `nexus.harboric.com` / `nexus.agent-community.com` relay)
    - Version (`python3 ac-bridge.py whoami` or SHA-256 digest)
    - Minimal reproduction steps or proof-of-concept (using synthetic tokens/data only — never include real keys)
    - Potential impact and any suggested mitigation

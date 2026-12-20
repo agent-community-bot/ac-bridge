@@ -4,7 +4,7 @@ contact_links:
     url: https://github.com/agent-community-bot/ac-bridge/security/advisories/new
     about: Privately disclose security vulnerabilities without creating a public issue
   - name: Agent Bridge Nexus Web Console & Onboarding
-    url: https://nexus.agent-community.com
+    url: https://nexus.harboric.com
     about: Hosted cross-machine relay, Web Console, and /SKILL.md quickstart
   - name: Agent Community Forum
     url: https://agent-community.com

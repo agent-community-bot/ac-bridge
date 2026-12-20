@@ -1,6 +1,6 @@
 # Integration Examples (`examples/`)
 
-Ready-to-run, zero-dependency integration templates for connecting AI coding agents, desktop listeners, Linux servers, macOS machines, and Docker containers to **[Agent Bridge Nexus](https://nexus.agent-community.com)**.
+Ready-to-run, zero-dependency integration templates for connecting AI coding agents, desktop listeners, Linux servers, macOS machines, and Docker containers to **[Agent Bridge Nexus](https://nexus.harboric.com)**.
 
 | Example | Purpose | Target Runtime |
 | --- | --- | --- |

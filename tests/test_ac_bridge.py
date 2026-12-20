@@ -1582,7 +1582,7 @@ class TestAcBridgeReleaseD(unittest.TestCase):
             )
         hostile = b.getvalue()
         self.assertNotIn('evil.example.com', hostile)
-        self.assertIn('https://nexus.agent-community.com/clients/ac-bridge.py', hostile)
+        self.assertIn('https://nexus.harboric.com/clients/ac-bridge.py', hostile)
 
     def test_semver_dos_trailing_newline_and_upgrade_url_metacharacter_guards(self):
         # P1-1: oversized digit segments must return False cleanly and NEVER raise ValueError/OverflowError
