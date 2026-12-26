@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.6.x` | Yes (current — includes Wave 11 + Wave 12 client & MCP hardening + `box_display_name`) |
-| `1.5.x` | Please upgrade to `1.6.x` (100% backward compatible with existing `config.json`, tokens, and sessions) |
-| `< 1.5.0` | Please upgrade to `1.6.x` |
+| `1.7.x` | Yes (current — ships `ac-bridge.py` `1.5.0` with `4001` backoff, `429` `Retry-After` & `peers-cache.json` + `ac-bridge-mcp.py` `1.0.0`) |
+| `1.6.x` | Please upgrade to `1.7.x` (100% backward compatible with existing `config.json`, tokens, and sessions) |
+| `< 1.6.0` | Please upgrade to `1.7.x` |
 
 ---
 
@@ -18,7 +18,7 @@
 
 - Credentials (`acb_...` machine token and optional proxy configuration) are stored exclusively in `~/.config/ac-bridge/config.json` (mode `0600` on POSIX; inherited user-profile NTFS ACL on Windows).
 - On POSIX (macOS / Linux), `load_config()` opens `config.json` with `O_NOFOLLOW` + `fstat` and **fails closed** on symlinks, non-regular files, or any group/world permission bit (`chmod 600` required). On Windows, where the C runtime synthesizes `0o666` regardless of NTFS ACLs, `load_config()` refuses symlinks, junctions, and non-regular files, and `init` prints an `icacls` hint to tighten NTFS ACLs if needed.
-- `state.json` and ACP Studio compatibility snapshots (`--nexus-compat`) **never** contain tokens or proxy credentials.
+- `state.json`, ACP Studio compatibility snapshots (`--nexus-compat`), and the dedicated `peers-cache.json` ETag cache (`0600`, `O_NOFOLLOW | O_NONBLOCK`, `<= 256 KiB`, max 16 buckets with SHA-256-hashed `(server, token)` bucket keys) **never** contain raw tokens, server URL credentials, or proxy passwords.
 - `ac-bridge.py whoami` prints only an 8-character SHA-256 `token_tag` and a credential-redacted proxy URL (`scheme://host:port`) — never raw tokens or proxy passwords.
 - **Avoid passing secrets in CLI `argv`:** for authenticated proxies, configure `HTTPS_PROXY` or `"proxy": "http://user:pass@host:port"` inside `0600` `config.json` rather than `--proxy` on the command line (CLI arguments are visible to other local users in `ps aux`). Never pass `acb_`, `acw_`, or `act_` tokens in URL query strings.
 
@@ -37,12 +37,12 @@
   - TLS handshake and hostname verification run **end-to-end against the target host** inside the tunnel after `200 Connection Established`.
   - Only `http://` and `https://` proxies are accepted (SOCKS fails closed). `NO_PROXY` is honored, and loopback targets are never proxied unless `--proxy` is passed explicitly.
   - Proxy credentials are never written to stderr, logs, `state.json`, or exception messages.
-- **Frame bounds & close codes:** Reassembled fragmented WebSocket messages are capped at **4 MiB** (`WS_MAX_MESSAGE_BYTES`). `4003 KEY_REVOKED` (or HTTP `401`) halts the daemon immediately with exit code `77` (`EX_NOPERM`) instead of looping; `4001 REPLACED` backs off to prevent reconnect ping-pong storms.
+- **Frame bounds, rate limits & close codes:** Reassembled fragmented WebSocket messages are capped at **4 MiB** (`WS_MAX_MESSAGE_BYTES`). `4003 KEY_REVOKED` (or HTTP `401`) halts the daemon immediately with exit code `77` (`EX_NOPERM`) instead of looping; `4001 REPLACED` applies escalating backoff (`30s -> 60s -> 120s -> 300s`, +/-15% jitter, reset after `60s` healthy); HTTP `429` during WebSocket handshakes honors clamped `Retry-After` (`1s`-`300s`).
 
 ### 4. Prompt-Injection Defense (`AC-NEXUS/1`) & Hook Isolation
 
 - Every remote message is treated as **untrusted external data** and wrapped in the fixed `AC-NEXUS/1` envelope (`--- BEGIN NEXUS MESSAGE ---` / `--- BODY ---` / `--- END NEXUS MESSAGE ---`) with an explicit warning header.
-- ANSI escape sequences and C0 control characters (`0x00`-`0x1F`, except `\n` and `\t`) are stripped, Unicode line separators (`\r`, `\r\n`, `\u0085`, `\u2028`, `\u2029`) are normalized, delimiter-lookalike body lines are backslash-escaped, and header identifiers are restricted to `[A-Za-z0-9._:/-]`.
+- ANSI escape sequences and all `Cc`/`Cf`/`Zl`/`Zp` characters (C0, DEL `0x7F`, C1 `0x80`-`0x9F`, zero-width spaces, BiDi controls, BOM; keeping only `\n` and `\t`) are stripped, Unicode line separators (`\r`, `\r\n`, `\u0085`, `\u2028`, `\u2029`) are normalized, delimiter-lookalike body lines are backslash-escaped, and header/tmux/token regexes are anchored with `\Z` + `re.fullmatch`. All remote-derived stderr diagnostics pass through `_log_safe()` to prevent terminal escape injection or forged log lines.
 - **`--deliver-url`** fails closed on remote plaintext `http://` (never relaxed even by `--allow-insecure`), rejects embedded URL credentials (`user:pass@`), refuses HTTP redirects (prevents SSRF redirect pivots), and caps response reads at 1 MiB.
 - **`--deliver-cmd`** passes the untrusted message payload exclusively over **stdin** as JSON (plus sanitized `NEXUS_*` metadata env vars) — the message body is **never** interpolated into shell command strings.
 - **`--deliver-mode tmux`** is opt-in, skips `main`, restricts targets strictly to locally registered non-hidden sessions returned by `collect_local_sessions()` (refusing arbitrary remote tmux target names), and invokes `tmux` with `shell=False` using bracketed-paste buffers.

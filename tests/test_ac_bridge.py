@@ -1209,7 +1209,7 @@ class TestAcBridgeReleaseD(unittest.TestCase):
             received['ua'] = hdrs.get('user-agent')
             conn.sendall(ac_bridge.encode_ws_frame(
                 ac_bridge._OP_TEXT,
-                json.dumps({'type': 'hello', 'box': 'proxied', 'latest_client_version': '1.4.0'}).encode('utf-8'),
+                json.dumps({'type': 'hello', 'box': 'proxied', 'latest_client_version': '1.5.0'}).encode('utf-8'),
                 from_client=False,
             ))
 
@@ -1243,7 +1243,7 @@ class TestAcBridgeReleaseD(unittest.TestCase):
 
         # End-to-end: the tunneled WebSocket handshake still reaches the real server
         self.assertEqual(received['auth'], f'Bearer {tok}')
-        self.assertEqual(received['ua'], 'ac-bridge-py/1.4.0')
+        self.assertEqual(received['ua'], 'ac-bridge-py/1.5.0')
 
     def test_proxy_failures_never_leak_credentials_and_reject_crlf_hosts(self):
         proxy = LoopbackConnectProxy(status_code=407).start()
@@ -1410,8 +1410,8 @@ class TestAcBridgeReleaseD(unittest.TestCase):
                             'kind': 'task', 'cipher': 'none', 'body': 'combined tick message',
                         }] if first else [],
                         'recommended_interval_sec': 30,
-                        'skill_version': '1.4.0',
-                        'latest_client_version': '1.4.0',
+                        'skill_version': '1.5.0',
+                        'latest_client_version': '1.5.0',
                         'server_time': 1700000000000,
                     }
                     if first:
@@ -1529,7 +1529,7 @@ class TestAcBridgeReleaseD(unittest.TestCase):
             )
         out = buf.getvalue()
         self.assertIn('v9.9.9', out)
-        self.assertIn('v1.4.0', out)
+        self.assertIn('v1.5.0', out)
         self.assertIn('curl -fsSL https://nexus.agent-community.com/clients/ac-bridge.py', out)
         self.assertIn('chmod +x', out)
 
@@ -1564,7 +1564,7 @@ class TestAcBridgeReleaseD(unittest.TestCase):
             self.assertEqual(b.getvalue(), '', f'unsafe version produced output: {bad!r}')
 
         # Equal or older versions never warn
-        for same in ('1.4.0', '1.3.0', '1.2.9', '0.0.1'):
+        for same in ('1.5.0', '1.4.0', '1.3.0', '1.2.9', '0.0.1'):
             ac_bridge._UPGRADE_WARNED = False
             b = io.StringIO()
             with redirect_stderr(b):
@@ -1810,7 +1810,7 @@ class TestAcBridgeReleaseD(unittest.TestCase):
                 who = json.loads(buf.getvalue())
                 self.assertEqual(who['proxy'], redacted_proxy_url)
                 self.assertTrue(who['ipv4'])
-                self.assertEqual(who['client_version'], '1.4.0')
+                self.assertEqual(who['client_version'], '1.5.0')
                 self.assertNotIn('proxypass', buf.getvalue())
                 self.assertNotIn('proxyuser', buf.getvalue())
                 self.assertNotIn(tok, buf.getvalue())
@@ -2180,10 +2180,19 @@ class TestWave12DisplayNameAndHardening(unittest.TestCase):
     def test_sync_payload_includes_box_display_name_only_when_configured(self):
         cfg = {'server': 'http://127.0.0.1:9', 'token': 'acb_' + 'c' * 24 + '_' + 'd' * 64, 'box_alias': 'b'}
         d0 = ac_bridge.BridgeDaemon(cfg, '/tmp', transport='http')
-        self.assertEqual(d0._sync_body([{'name': 'main'}]), {'sessions': [{'name': 'main'}]})
-        self.assertEqual(d0._sync_body([{'name': 'main'}], ws=True), {'type': 'sync', 'sessions': [{'name': 'main'}]})
+        self.assertEqual(
+            d0._sync_body([{'name': 'main'}]),
+            {'sessions': [{'name': 'main'}], 'client_version': ac_bridge.CLIENT_VERSION},
+        )
+        self.assertEqual(
+            d0._sync_body([{'name': 'main'}], ws=True),
+            {'type': 'sync', 'sessions': [{'name': 'main'}], 'client_version': ac_bridge.CLIENT_VERSION},
+        )
         d1 = ac_bridge.BridgeDaemon({**cfg, 'box_display_name': '小嘟'}, '/tmp', transport='http')
-        self.assertEqual(d1._sync_body([], ws=True), {'type': 'sync', 'sessions': [], 'box_display_name': '小嘟'})
+        self.assertEqual(
+            d1._sync_body([], ws=True),
+            {'type': 'sync', 'sessions': [], 'client_version': ac_bridge.CLIENT_VERSION, 'box_display_name': '小嘟'},
+        )
         d2 = ac_bridge.BridgeDaemon(cfg, '/tmp', transport='http', box_display_name_args=argparse.Namespace(box_display_name='CLI 名'))
         self.assertEqual(d2.box_display_name, 'CLI 名')
 
@@ -2495,6 +2504,339 @@ class TestWave12DisplayNameAndHardening(unittest.TestCase):
         # v1 (no e2e_v) ciphertexts still decrypt without AAD
         ct_v1 = AESGCM(key).encrypt(nonce, 'legacy'.encode('utf-8'), None)
         self.assertEqual(ac_bridge.maybe_decrypt_e2e(dict(msg2, body=b64u(ct_v1), meta={}), b64u(key)), 'legacy')
+
+
+class TestAcBridgeV150CostGovernance(unittest.TestCase):
+    def test_4001_escalating_backoff_jitter_reset_and_log_hint(self):
+        # Deterministic +/-15% jitter bounds for steps 1..5 (30 -> 60 -> 120 -> 300 -> 300)
+        expected = (30.0, 60.0, 120.0, 300.0, 300.0)
+        for streak, base in enumerate(expected, start=1):
+            self.assertAlmostEqual(
+                ac_bridge.compute_ws_replaced_backoff(streak, jitter_fn=lambda lo, hi: 1.0),
+                base,
+            )
+            lo_val = ac_bridge.compute_ws_replaced_backoff(streak, jitter_fn=lambda lo, hi: lo)
+            hi_val = ac_bridge.compute_ws_replaced_backoff(streak, jitter_fn=lambda lo, hi: hi)
+            self.assertAlmostEqual(lo_val, base * 0.85)
+            self.assertAlmostEqual(hi_val, base * 1.15)
+
+        # Daemon loop: 4 consecutive 4001s escalate 30->60->120->300, mention `ps aux | grep ac-bridge`,
+        # and a >=60s healthy session resets the streak back to step 1 (30s).
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {'server': 'http://127.0.0.1:9', 'token': 'acb_' + 'a' * 24 + '_' + 'b' * 64, 'box_alias': 'dup'}
+            daemon = ac_bridge.BridgeDaemon(cfg, config_dir=td, transport='ws', include_tmux=False)
+            waits = []
+            clock = [1000.0]
+            call_idx = [0]
+
+            def fake_monotonic():
+                return clock[0]
+
+            def fake_run_ws_session(once=False):
+                call_idx[0] += 1
+                # Calls 1..4 fail immediately (4001 ping-pong); call 5 runs cleanly for 65s then gets 4001.
+                if call_idx[0] == 5:
+                    clock[0] += 65.0
+                raise ac_bridge.WsReplaced('Server closed socket 4001: REPLACED')
+
+            def fake_wait(delay):
+                waits.append(delay)
+                if len(waits) >= 5:
+                    daemon.stop_event.set()
+                return True
+
+            daemon._run_ws_session = fake_run_ws_session
+            daemon.stop_event.wait = fake_wait
+            buf = io.StringIO()
+            real_mono = ac_bridge.time.monotonic
+            real_uniform = ac_bridge.random.uniform
+            try:
+                ac_bridge.time.monotonic = fake_monotonic
+                ac_bridge.random.uniform = lambda lo, hi: 1.0
+                with redirect_stderr(buf):
+                    rc = daemon.run(once=False)
+            finally:
+                ac_bridge.time.monotonic = real_mono
+                ac_bridge.random.uniform = real_uniform
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(waits, [30.0, 60.0, 120.0, 300.0, 30.0])
+            stderr_text = buf.getvalue()
+            self.assertIn('ps aux | grep ac-bridge', stderr_text)
+            self.assertIn('streak=1', stderr_text)
+            self.assertIn('streak=4', stderr_text)
+
+    def test_ws_connect_429_raises_ws_rate_limited_with_clamped_retry_after_and_daemon_honors_it(self):
+        # Pure parser clamping [1.0, 300.0]
+        self.assertEqual(ac_bridge.parse_retry_after_sec('42'), 42.0)
+        self.assertEqual(ac_bridge.parse_retry_after_sec('0'), 1.0)
+        self.assertEqual(ac_bridge.parse_retry_after_sec('-5'), 1.0)
+        self.assertEqual(ac_bridge.parse_retry_after_sec('9999'), 300.0)
+        self.assertEqual(ac_bridge.parse_retry_after_sec('not-a-num', default_sec=25.0), 25.0)
+        self.assertEqual(ac_bridge.parse_retry_after_sec(True, default_sec=25.0), 25.0)
+
+        # Real loopback TCP server returning HTTP 429 with Retry-After: 45
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        port = srv.getsockname()[1]
+        srv.listen(2)
+
+        def serve_once():
+            conn, _ = srv.accept()
+            try:
+                conn.recv(4096)
+                conn.sendall(
+                    b'HTTP/1.1 429 Too Many Requests\r\n'
+                    b'Retry-After: 45\r\n'
+                    b'Content-Length: 2\r\n'
+                    b'\r\n{}'
+                )
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=serve_once, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(ac_bridge.WsRateLimited) as ctx:
+                ac_bridge.ws_connect(
+                    f'http://127.0.0.1:{port}',
+                    'acb_' + 'a' * 24 + '_' + 'b' * 64,
+                    allow_insecure=True,
+                )
+            self.assertEqual(ctx.exception.retry_after_sec, 45.0)
+        finally:
+            t.join(timeout=2.0)
+            srv.close()
+
+        # Daemon loop honors WsRateLimited.retry_after_sec directly
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {'server': 'http://127.0.0.1:9', 'token': 'acb_' + 'a' * 24 + '_' + 'b' * 64, 'box_alias': 'rl'}
+            daemon = ac_bridge.BridgeDaemon(cfg, config_dir=td, transport='auto', include_tmux=False)
+            waits = []
+
+            def fake_ws(once=False):
+                raise ac_bridge.WsRateLimited('429 WS_RECONNECT_STORM', retry_after_sec=45.0)
+
+            def fake_wait(delay):
+                waits.append(delay)
+                daemon.stop_event.set()
+                return True
+
+            daemon._run_ws_session = fake_ws
+            daemon.stop_event.wait = fake_wait
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                rc = daemon.run(once=False)
+            self.assertEqual(rc, 0)
+            self.assertEqual(waits, [45.0])
+            self.assertIn('Retry-After 45.0s', buf.getvalue())
+
+    def test_cmd_peers_etag_304_dedicated_peers_cache_security_and_isolation(self):
+        # Anti-CRLF ETag validation
+        self.assertEqual(ac_bridge.sanitize_etag('"ag-0123456789abcdef"'), '"ag-0123456789abcdef"')
+        self.assertEqual(ac_bridge.sanitize_etag('W/"ag-123"'), 'W/"ag-123"')
+        for bad in ('"ok"\r\nX-Injected: 1', '"ok"\n', 'no-quotes', '""', '"' + 'a' * 129 + '"', None):
+            self.assertIsNone(ac_bridge.sanitize_etag(bad), f'must reject unsafe etag {bad!r}')
+
+        seen_if_none_match = []
+        server_etag = ['"ag-1111222233334444"']
+        server_boxes = [
+            [{'box': 'mac-a', 'online': True, 'transport': 'ws', 'sessions': [{'name': 'main', 'status': 'idle'}]}]
+        ]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                inm = self.headers.get('If-None-Match')
+                seen_if_none_match.append(inm)
+                if inm == server_etag[0]:
+                    self.send_response(304)
+                    self.send_header('ETag', server_etag[0])
+                    self.end_headers()
+                    return
+                body = json.dumps({'boxes': server_boxes[0], 'etag': server_etag[0]}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('ETag', server_etag[0])
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = os.path.join(td, 'config.json')
+                cache_path = os.path.join(td, 'peers-cache.json')
+                state_path = os.path.join(td, 'state.json')
+                token_a = 'acb_' + 'a' * 24 + '_' + '1' * 64
+                token_b = 'acb_' + 'b' * 24 + '_' + '2' * 64
+                ac_bridge.atomic_write_json(cfg_path, {
+                    'server': f'http://127.0.0.1:{port}',
+                    'token': token_a,
+                    'box_alias': 'mac-a',
+                }, mode=0o600)
+
+                def run_peers():
+                    out = io.StringIO()
+                    args = argparse.Namespace(
+                        config=cfg_path, json=True, online_only=False, live=True,
+                        all=False, allow_insecure=True, proxy=None, ipv4=False,
+                    )
+                    with redirect_stdout(out):
+                        rc = ac_bridge.cmd_peers(args)
+                    self.assertEqual(rc, 0)
+                    return json.loads(out.getvalue())
+
+                # 1st call: 200 -> populates dedicated peers-cache.json (0600), NEVER creates state.json
+                r1 = run_peers()
+                self.assertEqual(r1['boxes'][0]['box'], 'mac-a')
+                self.assertEqual(seen_if_none_match[-1], None)
+                self.assertTrue(os.path.exists(cache_path))
+                self.assertFalse(os.path.exists(state_path), 'cmd_peers must NEVER pollute state.json')
+                if not ac_bridge._is_windows():
+                    self.assertEqual(stat.S_IMODE(os.stat(cache_path).st_mode), 0o600)
+
+                # 2nd call: sends If-None-Match -> server returns 304 -> reuses cached boxes!
+                r2 = run_peers()
+                self.assertEqual(seen_if_none_match[-1], server_etag[0])
+                self.assertEqual(r2['boxes'][0]['box'], 'mac-a')
+
+                # Different token uses its own isolated bucket (does not send token_a's ETag!)
+                ac_bridge.atomic_write_json(cfg_path, {
+                    'server': f'http://127.0.0.1:{port}',
+                    'token': token_b,
+                    'box_alias': 'mac-b',
+                }, mode=0o600)
+                r3 = run_peers()
+                self.assertEqual(seen_if_none_match[-1], None)
+                self.assertEqual(r3['boxes'][0]['box'], 'mac-a')
+
+                # Symlink rejection: _load_peers_cache refuses symlinks and _save_peers_cache never overwrites target
+                real_target = os.path.join(td, 'victim.txt')
+                with open(real_target, 'w', encoding='utf-8') as f:
+                    f.write('KEEP_ME')
+                sym_cache = os.path.join(td, 'sym-peers-cache.json')
+                os.symlink(real_target, sym_cache)
+                self.assertEqual(ac_bridge._load_peers_cache(sym_cache), {})
+                ac_bridge._save_peers_cache(sym_cache, {'k': {'etag': '"ag-1"', 'boxes': [], 'updated_at': 1}})
+                with open(real_target, 'r', encoding='utf-8') as f:
+                    self.assertEqual(f.read(), 'KEEP_ME')
+
+                # > 256 KiB oversized cache file is ignored safely
+                big_cache = os.path.join(td, 'big-peers-cache.json')
+                with open(big_cache, 'wb') as f:
+                    f.write(b' ' * (ac_bridge.PEERS_CACHE_MAX_BYTES + 1024))
+                self.assertEqual(ac_bridge._load_peers_cache(big_cache), {})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_peers_cache_corrupt_infinity_fifo_and_hashed_server_url_bucket(self):
+        # ---- A corrupted file never reaches the renderer and never crashes a later save.
+        with tempfile.TemporaryDirectory() as td:
+            # json.loads accepts Infinity / NaN; int() of either raises, which used to crash _save_peers_cache.
+            cache_path = os.path.join(td, 'peers-cache.json')
+            with open(cache_path, 'w', encoding='utf-8') as f:
+                f.write('{"version":1,"buckets":{'
+                        '"inf":{"etag":"e1","boxes":[],"updated_at":Infinity},'
+                        '"nan":{"etag":"e2","boxes":[],"updated_at":NaN},'
+                        '"ok":{"etag":"e3","boxes":[],"updated_at":7},'
+                        '"notadict":1}}')
+            buckets = ac_bridge._load_peers_cache(cache_path)
+            self.assertEqual(sorted(buckets), ['inf', 'nan', 'ok'], 'non-object buckets are dropped')
+            # The finite timestamp survives and a corrupted one sorts as 0 instead of raising.
+            self.assertEqual(ac_bridge._peers_cache_sort_ts(buckets['ok']['updated_at']), 7)
+            self.assertEqual(ac_bridge._peers_cache_sort_ts(buckets['inf']['updated_at']), 0)
+            self.assertEqual(ac_bridge._peers_cache_sort_ts(buckets['nan']['updated_at']), 0)
+            self.assertEqual(ac_bridge._peers_cache_sort_ts('5'), 0)
+            self.assertEqual(ac_bridge._peers_cache_sort_ts(True), 0)
+            self.assertEqual(ac_bridge._peers_cache_sort_ts(float('inf')), 0)
+            # A large finite integer is legitimate data and is kept.
+            self.assertEqual(ac_bridge._peers_cache_sort_ts(10 ** 20), 10 ** 20)
+            self.assertEqual(ac_bridge._peers_cache_sort_ts(12.9), 12)
+            out = os.path.join(td, 'out.json')
+            ac_bridge._save_peers_cache(out, buckets)  # must not raise
+            self.assertTrue(os.path.exists(out))
+            self.assertEqual(sorted(ac_bridge._load_peers_cache(out)), ['inf', 'nan', 'ok'])
+
+            # Non-JSON and non-dict top-level files are ignored.
+            for raw in ('not json at all', '[1,2,3]', '"str"', '{}', '{"buckets":[1,2]}', ''):
+                with open(cache_path, 'w', encoding='utf-8') as f:
+                    f.write(raw)
+                self.assertEqual(ac_bridge._load_peers_cache(cache_path), {}, f'must ignore {raw!r}')
+
+            # Invalid UTF-8 is ignored rather than raising.
+            with open(cache_path, 'wb') as f:
+                f.write(b'\xff\xfe{"buckets":{}}')
+            self.assertEqual(ac_bridge._load_peers_cache(cache_path), {})
+
+        # ---- A FIFO at the cache path must not hang the daemon (O_NONBLOCK), unless on Windows
+        # where neither mkfifo nor O_NONBLOCK exists.
+        if hasattr(os, 'mkfifo') and hasattr(os, 'O_NONBLOCK'):
+            with tempfile.TemporaryDirectory() as td:
+                fifo = os.path.join(td, 'peers-cache.json')
+                os.mkfifo(fifo)
+                done = []
+                worker = threading.Thread(target=lambda: done.append(ac_bridge._load_peers_cache(fifo)), daemon=True)
+                worker.start()
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive(), '_load_peers_cache blocked on a FIFO')
+                self.assertEqual(done, [{}])
+        else:
+            self.skipTest('FIFO / O_NONBLOCK not available on this platform')
+
+        # ---- The bucket key hashes BOTH the server URL and the token, so nothing from a custom
+        # server URL (embedded userinfo, a query-string token, an internal host) is written to disk.
+        key = ac_bridge._peers_cache_bucket_key('https://user:s3cret@nexus.internal.example/v1?token=acb_topsecret', 'acb_tokenvalue')
+        self.assertRegex(key, r'^[0-9a-f]{12}:[0-9a-f]{16}$')
+        lowered = key.lower()
+        for secret in ('user', 's3cret', 'nexus.internal.example', 'topsecret', 'tokenvalue', 'https', 'v1', '?', '@'):
+            self.assertNotIn(secret, lowered, f'bucket key leaks {secret!r}')
+        self.assertEqual(
+            key,
+            ac_bridge._peers_cache_bucket_key('https://user:s3cret@nexus.internal.example/v1?token=acb_topsecret/', 'acb_tokenvalue'),
+            'a trailing slash on the server URL does not change the bucket',
+        )
+        # Distinct servers and distinct tokens always land in distinct buckets.
+        base = 'https://nexus.harboric.com'
+        self.assertNotEqual(ac_bridge._peers_cache_bucket_key(base, 't1'), ac_bridge._peers_cache_bucket_key(base, 't2'))
+        self.assertNotEqual(ac_bridge._peers_cache_bucket_key(base, 't1'), ac_bridge._peers_cache_bucket_key(base + '/x', 't1'))
+        # The persisted file itself carries only hashed keys.
+        with tempfile.TemporaryDirectory() as td:
+            cache_path = os.path.join(td, 'peers-cache.json')
+            ac_bridge._save_peers_cache(cache_path, {
+                key: {'etag': '"ag-1"', 'boxes': [], 'updated_at': 1},
+            })
+            with open(cache_path, 'r', encoding='utf-8') as fh:
+                on_disk = fh.read()
+            self.assertNotIn('s3cret', on_disk)
+            self.assertNotIn('nexus.internal.example', on_disk)
+            self.assertIn(key, on_disk)
+
+    def test_create_workspace_flag_is_deprecated_and_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, 'config.json')
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = ac_bridge.main([
+                    '--config', cfg_path,
+                    'init',
+                    '--server', 'https://nexus.harboric.com',
+                    '--create-workspace',
+                    '--box', 'my-box',
+                ])
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(rc, 2)
+            msg = err_buf.getvalue()
+            self.assertIn('https://nexus.harboric.com', msg)
+            self.assertIn('--create-workspace', msg)
+            self.assertFalse(os.path.exists(cfg_path), 'retired --create-workspace must not write config.json')
 
 
 if __name__ == '__main__':

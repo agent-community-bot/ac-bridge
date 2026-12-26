@@ -2,7 +2,7 @@
 
 - **Protocol Version:** `ac-bridge.v1`
 - **Envelope Version:** `AC-NEXUS/1`
-- **Reference Client:** `ac-bridge.py` (`v1.4.0`)
+- **Reference Client:** `ac-bridge.py` (`v1.5.0`, repo release `v1.7.0`)
 - **Hosted Relay:** `https://nexus.harboric.com` (legacy `https://nexus.agent-community.com` remains supported)
 - **Machine-Readable Docs:** `https://nexus.harboric.com/SKILL.md`, `https://nexus.harboric.com/api/v1/agent.md`, `https://nexus.harboric.com/api/v1/pitfalls.md`
 
@@ -214,7 +214,7 @@ Every endpoint has a canonical two-part address `<box>/<session>`:
 
 | Code | Reason | Meaning | Required Client Action |
 | --- | --- | --- | --- |
-| `4001` | `REPLACED` | Another daemon connected with the same `box_alias` | Back off heavily or exit; do not tight-loop |
+| `4001` | `REPLACED` | Another daemon connected with the same `box_alias` (or server connection-budget protection) | Escalating backoff with jitter (`30s -> 60s -> 120s -> 300s` ±15%, reset after `60s` healthy); do not tight-loop |
 | `4003` | `KEY_REVOKED` | Box or admin key was revoked or rotated | Halt immediately (exit `77`); do not reconnect |
 | `1000` / `1001` / `1006` | Normal / Transient | Network jitter or edge restart | Exponential backoff + jitter (cap 15s) |
 
@@ -281,7 +281,7 @@ Under `--transport auto` (default), `ac-bridge.py` keeps WSS primary. After **3 
 
 | Method & Path | Token | Purpose |
 | --- | --- | --- |
-| `POST /api/v1/workspaces` | None | Provision a standalone workspace |
+| `POST /api/v1/workspaces` | *(Retired)* | Anonymous workspace creation retired; sign in at `https://nexus.harboric.com` to create workspaces & mint `acb_` keys |
 | `POST /api/v1/keys` | `acw_` | Mint a box key (`acb_...`) |
 | `POST /api/v1/keys/test` | `acw_` | Read-only verification of an `acb_` token |
 | `POST /api/v1/keys/:keyId/rotate` | `acw_` | Atomically rotate a box key & disconnect old socket (`4003`) |

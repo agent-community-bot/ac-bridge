@@ -12,6 +12,7 @@ config.json
 sessions.json
 state.json
 seen_ids.json
+peers-cache.json
 inbox.jsonl
 inbox.jsonl.*
 daemon.log

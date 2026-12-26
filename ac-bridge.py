@@ -51,7 +51,7 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_SERVER = 'https://nexus.harboric.com'
-CLIENT_VERSION = '1.4.0'
+CLIENT_VERSION = '1.5.0'
 WS_PROTOCOL = 'ac-bridge.v1'
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -98,6 +98,17 @@ WS_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 # CONNECT target validation: NO CR/LF, NO whitespace, NO control characters (header-injection guard).
 _SAFE_HOST_RE = re.compile(r'^[A-Za-z0-9._:\[\]-]{1,255}\Z')
 _SEMVER_RE = re.compile(r'^\d{1,6}\.\d{1,6}\.\d{1,6}\Z', re.ASCII)
+_ETAG_SAFE_RE = re.compile(r'^(?:W/)?"[A-Za-z0-9._:-]{1,128}"\Z', re.ASCII)
+
+# 4001 WsReplaced escalating backoff (30s -> 60s -> 120s -> 300s, +/-15% jitter)
+WS_REPLACED_BACKOFF_STEPS = (30.0, 60.0, 120.0, 300.0)
+WS_REPLACED_RESET_HEALTHY_SEC = 60.0
+WS_REPLACED_JITTER_FRAC = 0.15
+
+# Dedicated cmd_peers ETag cache (never touches ACP Studio ~/.openclaw/nexus/state.json)
+PEERS_CACHE_FILENAME = 'peers-cache.json'
+PEERS_CACHE_MAX_BYTES = 262144  # 256 KiB cap
+PEERS_CACHE_MAX_BUCKETS = 16
 
 # Free-Plan-safe adaptive HTTP fallback backoff (Cloudflare Workers Free = 100k req/day).
 HTTP_FALLBACK_ACTIVE_SEC = 30.0
@@ -127,6 +138,122 @@ class WsAuthRefused(BridgeError):
 
 class WsReplaced(BridgeError):
     """4001 REPLACED — another daemon took ownership of this box_alias."""
+
+
+class WsRateLimited(BridgeError):
+    """HTTP 429 during WebSocket handshake — honor server Retry-After."""
+
+    def __init__(self, message, retry_after_sec=30.0):
+        super().__init__(message)
+        self.retry_after_sec = retry_after_sec
+
+
+def parse_retry_after_sec(raw_val, default_sec=30.0, min_sec=1.0, max_sec=300.0):
+    """Parse numeric Retry-After seconds and clamp strictly to [min_sec, max_sec]."""
+    if raw_val is not None and not isinstance(raw_val, bool):
+        try:
+            sec = float(str(raw_val).strip())
+            if math.isfinite(sec):
+                return min(float(max_sec), max(float(min_sec), sec))
+        except (TypeError, ValueError):
+            pass
+    return min(float(max_sec), max(float(min_sec), float(default_sec)))
+
+
+def compute_ws_replaced_backoff(streak, jitter_fn=None):
+    """Escalating 4001 WsReplaced backoff: 30s -> 60s -> 120s -> 300s (+/-15% jitter)."""
+    idx = max(0, min(int(streak) - 1, len(WS_REPLACED_BACKOFF_STEPS) - 1))
+    base = WS_REPLACED_BACKOFF_STEPS[idx]
+    lo = 1.0 - WS_REPLACED_JITTER_FRAC
+    hi = 1.0 + WS_REPLACED_JITTER_FRAC
+    factor = float(jitter_fn(lo, hi)) if jitter_fn is not None else random.uniform(lo, hi)
+    return max(1.0, base * factor)
+
+
+def sanitize_etag(raw):
+    """Strict RFC ETag allowlist preventing CR/LF header injection."""
+    if not isinstance(raw, str) or '\r' in raw or '\n' in raw:
+        return None
+    s = raw.strip(' \t')
+    if not s or not _ETAG_SAFE_RE.fullmatch(s):
+        return None
+    return s
+
+
+def _peers_cache_bucket_key(server_url, token):
+    """Bucket key for one (server, token) pair: BOTH parts are hashed, so nothing from the server
+    URL (embedded userinfo, a query-string token, an internal hostname) is ever written to disk."""
+    server_hash = hashlib.sha256(str(server_url or '').strip().rstrip('/').encode('utf-8')).hexdigest()[:12]
+    tok_hash = hashlib.sha256(str(token or '').encode('utf-8')).hexdigest()[:16]
+    return f'{server_hash}:{tok_hash}'
+
+
+def _load_peers_cache(cache_path):
+    """Load dedicated peers-cache.json safely (rejects symlinks, caps reads at 256 KiB)."""
+    if not cache_path or os.path.islink(cache_path) or not os.path.exists(cache_path):
+        return {}
+    # O_NONBLOCK: `open(2)` blocks until a writer appears when the path is a FIFO, so a planted
+    # (or stray) named pipe would hang the daemon before the regular-file check below ever runs.
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(cache_path, flags)
+    except OSError:
+        return {}
+    try:
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > PEERS_CACHE_MAX_BYTES:
+                return {}
+            raw = f.read(PEERS_CACHE_MAX_BYTES + 1)
+            if len(raw) > PEERS_CACHE_MAX_BYTES:
+                return {}
+        parsed = json.loads(raw.decode('utf-8'))
+        if not isinstance(parsed, dict):
+            return {}
+        buckets = parsed.get('buckets')
+        if not isinstance(buckets, dict):
+            return {}
+        # Drop any bucket that is not a JSON object (a corrupted file must never reach the renderer).
+        return {k: v for k, v in buckets.items() if isinstance(k, str) and isinstance(v, dict)}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+
+
+def _peers_cache_sort_ts(value):
+    """`updated_at` as a finite number, else 0. json.loads accepts Infinity / NaN, and int() of
+    either raises, so an unvalidated value here would crash every later `peers` run."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    try:
+        return int(value)
+    except (OverflowError, ValueError):
+        return 0
+
+
+def _save_peers_cache(cache_path, buckets):
+    """Atomically persist peers-cache.json with 0600 mode (refuses symlinks, <= 256 KiB)."""
+    if not cache_path or os.path.islink(cache_path) or not isinstance(buckets, dict):
+        return
+    # Keep only the newest PEERS_CACHE_MAX_BUCKETS entries
+    items = sorted(
+        ((k, v) for k, v in buckets.items() if isinstance(k, str) and isinstance(v, dict)),
+        key=lambda kv: _peers_cache_sort_ts(kv[1].get('updated_at')),
+        reverse=True,
+    )[:PEERS_CACHE_MAX_BUCKETS]
+    pruned = dict(items)
+    payload = {'version': 1, 'buckets': pruned}
+    while len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) > PEERS_CACHE_MAX_BYTES:
+        if len(pruned) <= 1:
+            return
+        oldest_key = list(pruned.keys())[-1]
+        del pruned[oldest_key]
+        payload = {'version': 1, 'buckets': pruned}
+    try:
+        atomic_write_json(cache_path, payload, mode=0o600)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1032,6 +1159,12 @@ def ws_connect(server_url, token, timeout=15.0, allow_insecure=False, ssl_contex
         status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
         if status_code in (401, 403):
             raise WsAuthRefused(f'WebSocket handshake rejected ({status_code}): {status_line}')
+        if status_code == 429:
+            retry_sec = parse_retry_after_sec(headers.get('retry-after'), default_sec=30.0, min_sec=1.0, max_sec=300.0)
+            raise WsRateLimited(
+                f'WebSocket handshake rate limited (429): {status_line}',
+                retry_after_sec=retry_sec,
+            )
         if status_code != 101:
             raise BridgeError(f'WebSocket upgrade failed ({status_code}): {status_line}')
         if headers.get('sec-websocket-accept') != expected_accept:
@@ -1056,8 +1189,9 @@ def http_json(server_url, method, path, token=None, body=None, etag=None, timeou
     headers = {'User-Agent': f'ac-bridge-py/{CLIENT_VERSION}', 'Accept': 'application/json'}
     if token:
         headers['Authorization'] = f'Bearer {token}'
-    if etag:
-        headers['If-None-Match'] = etag
+    safe_etag = sanitize_etag(etag)
+    if safe_etag:
+        headers['If-None-Match'] = safe_etag
     data = None
     if body is not None:
         headers['Content-Type'] = 'application/json'
@@ -1871,7 +2005,7 @@ class BridgeDaemon:
 
     def _sync_body(self, sessions, ws=False):
         """Sync payload (Wave 12 §2.5): box_display_name is included ONLY when explicitly configured."""
-        body = {'sessions': sessions}
+        body = {'sessions': sessions, 'client_version': CLIENT_VERSION}
         if self.box_display_name:
             body['box_display_name'] = self.box_display_name
         if ws:
@@ -2014,7 +2148,7 @@ class BridgeDaemon:
         self.last_sessions = sessions
         new_hash = compute_sessions_hash(sessions)
 
-        body = {}
+        body = {'client_version': CLIENT_VERSION}
         name_changed = self.box_display_name != (self.last_box_name_synced or '')
         if new_hash != self.last_sync_hash or not self.last_server_hash or name_changed:
             body['sessions'] = sessions
@@ -2225,6 +2359,7 @@ class BridgeDaemon:
     def run(self, once=False):
         self._write_pid()
         attempt = 0
+        replaced_streak = 0
         consecutive_ws_failures = 0
         http_fallback = False
         next_ws_probe_at = 0.0
@@ -2245,6 +2380,8 @@ class BridgeDaemon:
                     elif self.transport == 'ws':
                         self._run_ws_session(once=False)
                         consecutive_ws_failures = 0
+                        if time.monotonic() - started >= WS_REPLACED_RESET_HEALTHY_SEC:
+                            replaced_streak = 0
                     elif http_fallback:
                         # Temporary Free-Plan-safe HTTP fallback (auto transport only)
                         interval = self.run_http_cycle()
@@ -2263,14 +2400,31 @@ class BridgeDaemon:
                         self._run_ws_session(once=False)
                         consecutive_ws_failures = 0
                         attempt = 0
+                        if time.monotonic() - started >= WS_REPLACED_RESET_HEALTHY_SEC:
+                            replaced_streak = 0
                 except WsAuthRefused as exc:
                     sys.stderr.write(f'[ac-bridge] FATAL auth error (token={token_tag(self.token)}): {_log_safe(exc)}\n')
                     return EX_NOPERM
+                except WsRateLimited as exc:
+                    delay = parse_retry_after_sec(exc.retry_after_sec, default_sec=30.0, min_sec=1.0, max_sec=300.0)
+                    sys.stderr.write(
+                        f'[ac-bridge] Rate limited during WebSocket handshake ({_log_safe(exc)}); '
+                        f'honoring Retry-After {delay:.1f}s...\n'
+                    )
+                    self.stop_event.wait(delay)
                 except WsReplaced as exc:
-                    delay = random.uniform(20.0, 30.0)
-                    sys.stderr.write(f'[ac-bridge] WARNING {_log_safe(exc)}; backing off {delay:.1f}s\n')
+                    if time.monotonic() - started >= WS_REPLACED_RESET_HEALTHY_SEC:
+                        replaced_streak = 0
+                    replaced_streak += 1
+                    delay = compute_ws_replaced_backoff(replaced_streak)
+                    sys.stderr.write(
+                        f'[ac-bridge] WARNING {_log_safe(exc)}; duplicate daemon suspected '
+                        f'(check: ps aux | grep ac-bridge); backing off {delay:.1f}s (streak={replaced_streak})\n'
+                    )
                     self.stop_event.wait(delay)
                 except Exception as exc:
+                    if time.monotonic() - started >= WS_REPLACED_RESET_HEALTHY_SEC:
+                        replaced_streak = 0
                     if time.monotonic() - started >= 30.0:
                         attempt = 0
                     delay = random.uniform(
@@ -2311,34 +2465,15 @@ def cmd_init(args):
     proxy = _normalize_proxy_url(_resolve_proxy(args))
 
     if args.create_workspace:
-        status, _, ws_data = http_json(
-            server, 'POST', '/api/v1/workspaces',
-            body={'name': args.workspace_name or f'{box_alias} Workspace'},
-            allow_insecure=args.allow_insecure, proxy=proxy,
+        sys.stderr.write(
+            '[ac-bridge] ERROR: --create-workspace has been retired (anonymous standalone workspace creation is disabled).\n'
+            '[ac-bridge] Sign in at https://nexus.harboric.com to create a workspace and generate an acb_ machine key,\n'
+            '[ac-bridge] then run: python3 ac-bridge.py init --server https://nexus.harboric.com --box <alias> --token <acb_...>\n'
         )
-        if status != 201:
-            raise BridgeError(f'Workspace creation failed (HTTP {status}): {ws_data}')
-        admin_token = ws_data['admin_token']
-        workspace_id = ws_data['workspace_id']
-
-        k_status, _, k_data = http_json(
-            server, 'POST', '/api/v1/keys',
-            token=admin_token,
-            body={'box_alias': box_alias},
-            allow_insecure=args.allow_insecure, proxy=proxy,
-        )
-        if k_status != 201:
-            raise BridgeError(f'Box key issuance failed (HTTP {k_status}): {k_data}')
-        box_token = k_data['box_token']
-        box_alias = k_data['box_alias']
-        print('=== SAVE YOUR WORKSPACE ADMIN TOKEN (SHOWN ONCE) ===')
-        print(f'Workspace ID:  {workspace_id}')
-        print(f'Admin Token:   {admin_token}')
-        print(f'Web Console:   {server}')
-        print('====================================================')
+        return 2
     else:
         if not box_token:
-            raise BridgeError('Provide --token acb_... or --create-workspace')
+            raise BridgeError('Provide --token acb_... (sign in at https://nexus.harboric.com to mint a machine key)')
         m = _BOX_TOKEN_RE.fullmatch(box_token.strip())
         if not m:
             raise BridgeError('Invalid box token format (expected acb_<24hex>_<64hex>)')
@@ -2482,13 +2617,50 @@ def cmd_peers(args):
             pass
 
     if boxes is None:
-        status, _, data = http_json(
-            cfg['server'], 'GET', '/api/v1/agents',
-            token=cfg['token'], allow_insecure=args.allow_insecure, proxy=_resolve_proxy(args, cfg),
+        cache_path = os.path.join(cfg_dir, PEERS_CACHE_FILENAME)
+        bucket_key = _peers_cache_bucket_key(cfg['server'], cfg['token'])
+        cache_buckets = _load_peers_cache(cache_path)
+        cached_bucket = cache_buckets.get(bucket_key) if isinstance(cache_buckets, dict) else None
+        cached_etag = (
+            sanitize_etag(cached_bucket.get('etag'))
+            if isinstance(cached_bucket, dict) and isinstance(cached_bucket.get('boxes'), list)
+            else None
         )
-        if status != 200:
+
+        status, resp_headers, data = http_json(
+            cfg['server'], 'GET', '/api/v1/agents',
+            token=cfg['token'], etag=cached_etag,
+            allow_insecure=args.allow_insecure, proxy=_resolve_proxy(args, cfg),
+        )
+        if status == 304 and isinstance(cached_bucket, dict) and isinstance(cached_bucket.get('boxes'), list):
+            roster = cached_bucket['boxes']
+        elif status == 200 and isinstance(data, dict):
+            roster = data.get('boxes') or []
+            header_etag = None
+            if isinstance(resp_headers, dict):
+                for k, v in resp_headers.items():
+                    if str(k).lower() == 'etag':
+                        header_etag = v
+                        break
+            new_etag = sanitize_etag(header_etag or data.get('etag'))
+            if new_etag and isinstance(roster, list):
+                cache_buckets[bucket_key] = {
+                    'etag': new_etag,
+                    'boxes': roster,
+                    'updated_at': int(time.time()),
+                }
+                _save_peers_cache(cache_path, cache_buckets)
+        elif status == 304:
+            # Unexpected 304 without usable local cache: recover cleanly with unconditional GET.
+            status, _, data = http_json(
+                cfg['server'], 'GET', '/api/v1/agents',
+                token=cfg['token'], allow_insecure=args.allow_insecure, proxy=_resolve_proxy(args, cfg),
+            )
+            if status != 200 or not isinstance(data, dict):
+                raise BridgeError(f'GET /api/v1/agents failed ({status}): {data}')
+            roster = data.get('boxes') or []
+        else:
             raise BridgeError(f'GET /api/v1/agents failed ({status}): {data}')
-        roster = data.get('boxes') or []
         if args.online_only:
             roster = [b for b in roster if b.get('online')]
         roster = _filter_hidden_boxes(roster, args.all)

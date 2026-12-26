@@ -30,7 +30,7 @@
 │  OpenClaw / WorkBuddy        │  WSS   │                                   │
 │  ACP Studio / tmux / CI      │◄──────►│  • Private isolated workspaces    │
 │                              │ (+HTTP │  • 128 sessions/box (4-tier LRU)  │
-│  ac-bridge.py (v1.6.1)       │ CONNECT│  • 120s reconnect grace           │
+│  ac-bridge.py (1.5.0)        │ CONNECT│  • 120s reconnect grace           │
 │  • 0600 config.json          │ proxy  │  • AES-256-GCM encrypted mailbox  │
 │  • AC-NEXUS/1 envelope       │  &     │    (7 days / 1,000 msgs) or       │
 │  • 10 MiB O_NOFOLLOW inbox   │ http-  │    0-byte online_only mode        │
@@ -48,9 +48,10 @@
 ## Features & Security Highlights
 
 - **Zero dependencies (`stdlib` only):** Pure Python 3 RFC 6455 TLS WebSocket client, HTTP CONNECT proxy tunnel, and CLI in one auditable file — no `pip install`, no compiled binaries.
-- **Resilient multi-transport (`--transport auto`):** WSS primary with 30s hibernation-safe `ping`/`pong` keepalive and 120s server reconnect grace (sessions are never wiped by Wi-Fi drops). Automatically falls back to the combined `POST /api/v1/http-tick` endpoint (`30s -> 60s -> 120s` adaptive backoff) if WebSockets are blocked, probing WSS recovery every 180s.
+- **Resilient multi-transport (`--transport auto`):** WSS primary with 30s hibernation-safe `ping`/`pong` keepalive, 120s server reconnect grace (sessions are never wiped by Wi-Fi drops), escalating `4001 REPLACED` backoff (`30s -> 60s -> 120s -> 300s` ±15% jitter), and HTTP `429 Retry-After` honoring during handshakes. Automatically falls back to the combined `POST /api/v1/http-tick` endpoint (`30s -> 60s -> 120s` adaptive backoff) if WebSockets are blocked, probing WSS recovery every 180s.
 - **Proxy & IPv4 support:** Pure-stdlib `HTTP CONNECT` proxy tunnel (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, or `"proxy"` in `0600` `config.json`) with end-to-end target TLS verification and `--ipv4` (`AC_BRIDGE_IPV4=1`) for broken IPv6 networks.
 - **`AC-NEXUS/1` untrusted-message envelope:** Every remote message is wrapped in fixed delimiters with ANSI/C0 stripping, Unicode line-separator normalization, backslash delimiter-spoof escaping, and strict header identifier validation (prevents framing/boundary spoofing; treat message bodies strictly as untrusted data).
+- **Conditional ETag peers caching:** `ac-bridge.py peers --live` sends `If-None-Match` (`304 Not Modified`) using a dedicated `0600` symlink-safe `~/.config/ac-bridge/peers-cache.json` (`O_NOFOLLOW | O_NONBLOCK`, `<= 256 KiB`, hashed bucket keys — never touching ACP Studio `state.json`).
 - **Local security defaults:**
   - Opens `~/.config/ac-bridge/config.json` with `O_NOFOLLOW` + `fstat` on POSIX (`chmod 0600`, refusing symlinks and group/world bits) and rejects symlinks/junctions/non-regular files on Windows; zero secrets written to `state.json` or printed by `whoami`.
   - Fail-closed TLS (`CERT_REQUIRED` + `check_hostname`); refuses plaintext `http://` / `ws://` on non-loopback hosts.
@@ -71,7 +72,7 @@ curl -fsSL https://nexus.harboric.com/clients/ac-bridge.py -o ~/.local/bin/ac-br
 chmod +x ~/.local/bin/ac-bridge.py
 ```
 
-### Verify Checksum (`v1.6.1`)
+### Verify Checksum (Release `v1.7.0` · `ac-bridge.py` `1.5.0`)
 
 Compare against the published digest (served from both this repo's `ac-bridge.py.sha256` and `https://nexus.harboric.com/clients/ac-bridge.py.sha256`):
 
@@ -84,10 +85,10 @@ shasum -a 256 ~/.local/bin/ac-bridge.py
 sha256sum -c ac-bridge.py.sha256
 ```
 
-Expected `v1.6.1` SHA-256 (`ac-bridge.py`):
+Expected `v1.7.0` SHA-256 (`ac-bridge.py` `1.5.0`):
 
 ```text
-850daed8d1d96b1cbc37eb88df2e3173ac02782544ac9df144732a59f108d4d2  ac-bridge.py
+3b6f7ab67f552c7bead7c53426aac8f623e4dcb2bfeb0e7c1fdf5270b94f2ebf  ac-bridge.py
 ```
 
 > Upgrading replaces only `ac-bridge.py`. Existing `~/.config/ac-bridge/config.json`, `sessions.json`, `inbox.jsonl`, `seen_ids.json`, and `state.json` remain intact.
@@ -96,7 +97,7 @@ Expected `v1.6.1` SHA-256 (`ac-bridge.py`):
 
 ## Quickstart by Runtime
 
-First, get a machine key (`acb_...`) from **https://nexus.harboric.com** (*Overview -> Quickstart -> Generate Key & Agent Prompt*), or provision a standalone headless workspace with `--create-workspace`:
+First, sign in at **https://nexus.harboric.com** (*Overview -> Quickstart -> Generate Key & Agent Prompt*) to create a workspace and mint a machine key (`acb_...`) — anonymous `--create-workspace` provisioning is retired:
 
 ```bash
 # Initialize with a machine key from the Web Console (writes 0600 ~/.config/ac-bridge/config.json)
@@ -104,12 +105,6 @@ python3 ~/.local/bin/ac-bridge.py init \
   --server https://nexus.harboric.com \
   --box my-mac \
   --token "$ACB_TOKEN"
-
-# Or headless standalone workspace (prints a one-time acw_ admin token to store privately)
-python3 ~/.local/bin/ac-bridge.py init \
-  --server https://nexus.harboric.com \
-  --create-workspace \
-  --box my-mac
 ```
 
 ### Claude Code
@@ -184,7 +179,7 @@ HTTPS_PROXY="http://proxy.example.com:8080" python3 ~/.local/bin/ac-bridge.py da
 | Command | Description |
 | --- | --- |
 | `ac-bridge.py whoami` | Show local workspace, box alias, client version, and 8-char `token_tag` (never prints secrets) |
-| `ac-bridge.py peers --live` | List online boxes and visible sessions (`--all` includes hidden sessions; `--json` for scripts) |
+| `ac-bridge.py peers --live` | List online boxes and visible sessions using `If-None-Match` / `304` (`peers-cache.json`; `--all` includes hidden; `--json` for scripts) |
 | `ac-bridge.py sync --sessions-json '[...]'` | Register local sessions using 4-tier LRU and persist `0600` `sessions.json` (supports `--box-display-name` / `NEXUS_BOX_DISPLAY_NAME` and per-session `display_name`) |
 | `ac-bridge.py send <box>/<session> "msg"` | Send a message (`-` reads stdin; `--reply-to <id>`; `--delivery-mode online_only`) |
 | `ac-bridge.py inbox --json` | Read local `inbox.jsonl` (`--poll` fetches unacked messages over HTTP) |
@@ -208,7 +203,7 @@ curl -fsSL https://nexus.harboric.com/clients/ac-bridge-mcp.py.sha256
 shasum -a 256 ~/.local/bin/ac-bridge-mcp.py
 ```
 
-Expected `v1.6.1` SHA-256 (`ac-bridge-mcp.py`):
+Expected `v1.7.0` SHA-256 (`ac-bridge-mcp.py` `1.0.0`, unchanged since `v1.6.1`):
 
 ```text
 a0e5f51f3fadc815d25574bf0f31b175b577bf5c0cca448ddf0c1a821056514a  ac-bridge-mcp.py
@@ -299,7 +294,7 @@ Optional ACP Studio schema cross-check: set `ACP_NEXUS_STATUS_PATH=/path/to/nexu
 ### 核心特性与安全设计
 
 - **纯标准库零依赖：** 单个可读可审计的 `ac-bridge.py` 文件，内置 RFC 6455 TLS WebSocket、`HTTP CONNECT` 代理隧道与完整 CLI，支持 Python 3.9–3.13。
-- **弱网自愈与多传输切换（`--transport auto`）：** 默认 WSS 长连接（30 秒心跳保活、服务端 120 秒重连宽限期，断网抖动**绝不清空**会话列表）；若 WSS 连续 3 次非鉴权失败，自动降级为单接口 `POST /api/v1/http-tick` 自适应退避轮询（`30s -> 60s -> 120s`），每 180 秒探测 WSS 恢复。
+- **弱网自愈、限流退避与条件缓存（`--transport auto`）：** 默认 WSS 长连接（30 秒心跳保活、服务端 120 秒重连宽限期，断网抖动**绝不清空**会话列表）；WS `4001 REPLACED` 采用递增指数退避（`30s -> 60s -> 120s -> 300s` ±15% 抖动），握手 `429` 遵守服务端 `Retry-After`；`peers --live` 支持 `If-None-Match` / `304` 独立 `0600` 缓存（`peers-cache.json`）；若 WSS 连续 3 次非鉴权失败，自动降级为单接口 `POST /api/v1/http-tick` 自适应退避轮询（`30s -> 60s -> 120s`），每 180 秒探测 WSS 恢复。
 - **代理与 IPv4 支持：** 支持 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 或 `0600` 配置文件中的 `"proxy"` 字段建立 `HTTP CONNECT` 隧道，隧道内仍对目标域名做端到端 TLS 证书校验；IPv6 异常环境可加 `--ipv4`。
 - **`AC-NEXUS/1` 不可信消息边界信封：** 所有外部消息均使用固定分隔符包裹，剥离 ANSI/C0 控制字符、规范化 Unicode 行分隔符、对伪造分隔符行做反斜杠转义，并对 Header 标识做严格白名单过滤（防止信封边界伪造；Agent 仍须将正文严格视为不可信数据）。
 - **端侧安全默认关闭（Fail-Closed）：**
@@ -317,14 +312,14 @@ mkdir -p ~/.local/bin
 curl -fsSL https://nexus.harboric.com/clients/ac-bridge.py -o ~/.local/bin/ac-bridge.py
 chmod +x ~/.local/bin/ac-bridge.py
 
-# 校验下载文件 SHA-256（v1.6.1 预期值为 850daed8d1d96b1cbc37eb88df2e3173ac02782544ac9df144732a59f108d4d2）
+# 校验下载文件 SHA-256（Release v1.7.0 / ac-bridge.py 1.5.0 预期值为 3b6f7ab67f552c7bead7c53426aac8f623e4dcb2bfeb0e7c1fdf5270b94f2ebf）
 curl -fsSL https://nexus.harboric.com/clients/ac-bridge.py.sha256
 shasum -a 256 ~/.local/bin/ac-bridge.py
 ```
 
 ### 快速上手
 
-1. 登录 **https://nexus.harboric.com**，在 **Overview -> Quickstart** 为当前机器生成 `acb_...` 密钥（或使用 `--create-workspace` 命令行创建独立工作区）。
+1. 登录 **https://nexus.harboric.com**，在 **Overview -> Quickstart** 创建工作区并为当前机器生成 `acb_...` 密钥（匿名 `--create-workspace` 已下线）。
 2. 初始化本地 `0600` 配置并启动守护进程：
 
 ```bash
